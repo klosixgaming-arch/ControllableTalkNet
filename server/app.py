@@ -410,10 +410,11 @@ class RVCPayload(BaseModel):
 
 
 class SynthesizePayload(BaseModel):
-    voice_id: str
-    transcript: str
+    voice_id: str = ""
+    transcript: str = ""
     reference_audio_path: Optional[str] = None
     disable_reference: bool = False
+    direct_rvc: bool = False
     pitch_shift_semitones: float = 0.0
     speed: float = 1.0
     pitch_extractor: str = "rmvpe"
@@ -440,6 +441,7 @@ def api_synthesize(body: SynthesizePayload):
             transcript=body.transcript,
             reference_audio_path=body.reference_audio_path,
             disable_reference=body.disable_reference,
+            direct_rvc=body.direct_rvc,
             pitch_shift_semitones=body.pitch_shift_semitones,
             speed=body.speed,
             pitch_extractor=body.pitch_extractor,
@@ -800,7 +802,7 @@ def api_train_clip_audio(name: str, filename: str):
 
 class StartTrainPayload(BaseModel):
     voice_name: str
-    mode: str = "talknet_and_rvc"  # talknet_and_rvc | singer_and_rvc | rvc_only | talknet_only | singer_only
+    mode: str = "talknet_and_rvc"  # talknet_and_rvc | singer_and_rvc | rvc_only | talknet_only | singer_only | hifigan_only
     preset: str = "standard"  # quick | standard | best
     talknet_sample_rate: int = 22050
     durs_epochs: int = 0
@@ -813,6 +815,8 @@ class StartTrainPayload(BaseModel):
     rvc_epochs: int = 0
     rvc_batch_size: int = 0  # 0 = hardware-auto
     rvc_pretrain: str = "titan"
+    finetune_hifigan: bool = False
+    hifigan_epochs: int = 40
     resume: bool = False
     auto_stop: bool = True
     early_stop_patience: int = 0
@@ -834,6 +838,8 @@ def _build_train_cfg(body: StartTrainPayload) -> TalkNetTrainConfig:
         rvc_epochs=body.rvc_epochs,
         rvc_batch_size=body.rvc_batch_size,
         rvc_pretrain=body.rvc_pretrain,
+        finetune_hifigan=body.finetune_hifigan,
+        hifigan_epochs=body.hifigan_epochs,
         resume=body.resume,
         auto_stop=body.auto_stop,
         early_stop_patience=body.early_stop_patience,
@@ -951,6 +957,195 @@ def api_train_stop_early(job_id: Optional[str] = None):
 @app.post("/api/train/cancel")
 def api_train_cancel(job_id: Optional[str] = None):
     return {"cancelled": _jobs.cancel(job_id)}
+
+
+# ---------------------------------------------------------------------------
+# Next-Gen Voice Engines API (Seed-VC V2 + Resemble AI Chatterbox)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/nextgen/status")
+def api_nextgen_status():
+    from talknet2.engines.voice_prompts import list_voice_prompts
+
+    eng = get_engine()
+    return {
+        "seedvc": eng.get_seed_vc_engine().is_available(),
+        "chatterbox": eng.get_chatterbox_engine().is_available(),
+        "voice_prompts": list_voice_prompts(eng.config),
+    }
+
+
+@app.post("/api/nextgen/voice-prompts/upload")
+async def api_nextgen_upload_prompt(file: UploadFile = File(...)):
+    from talknet2.engines.voice_prompts import list_voice_prompts
+
+    eng = get_engine()
+    pdir = Path(eng.config.reference_dir) / "voice_prompts"
+    pdir.mkdir(parents=True, exist_ok=True)
+    raw_name = Path(file.filename or "target_voice.wav").name
+    dest = pdir / raw_name
+    dest.write_bytes(await file.read())
+    return {
+        "id": f"prompt:{dest.name}",
+        "name": dest.stem,
+        "voice_prompts": list_voice_prompts(eng.config),
+    }
+
+
+@app.get("/api/nextgen/voice-prompts/file")
+def api_nextgen_get_prompt_file(prompt_id: str = Query(...)):
+    from talknet2.engines.voice_prompts import resolve_voice_prompt
+
+    eng = get_engine()
+    try:
+        p, _ = resolve_voice_prompt(eng.config, prompt_id)
+        return FileResponse(str(p))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class SeedVCPayload(BaseModel):
+    source_audio_path: str
+    target_voice: str
+    convert_style: bool = True
+    diffusion_steps: int = 30
+    length_adjust: float = 1.0
+    intelligibility_cfg_rate: float = 0.7
+    similarity_cfg_rate: float = 0.7
+    top_p: float = 0.9
+    temperature: float = 1.0
+    repetition_penalty: float = 1.0
+    use_novasr: bool = True
+    normalize_output: bool = True
+    output_format: str = "mp3"
+    output_sample_rate: Optional[int] = 48000
+
+
+@app.post("/api/nextgen/seedvc")
+def api_nextgen_seedvc(body: SeedVCPayload):
+    from talknet2.engines.voice_prompts import resolve_voice_prompt, save_nextgen_history
+
+    eng = get_engine()
+    try:
+        tgt_path, tgt_label = resolve_voice_prompt(eng.config, body.target_voice)
+        audio, sr, timings = eng.get_seed_vc_engine().convert(
+            source_audio_path=body.source_audio_path,
+            target_voice_path=tgt_path,
+            convert_style=body.convert_style,
+            diffusion_steps=body.diffusion_steps,
+            length_adjust=body.length_adjust,
+            intelligibility_cfg_rate=body.intelligibility_cfg_rate,
+            similarity_cfg_rate=body.similarity_cfg_rate,
+            top_p=body.top_p,
+            temperature=body.temperature,
+            repetition_penalty=body.repetition_penalty,
+        )
+        mode_lbl = "Seed-VC V2 + Style" if body.convert_style else "Seed-VC V2 Timbre"
+        src_name = Path(body.source_audio_path).name
+        transcript_note = eng.get_reference_transcript(body.source_audio_path) or f"{mode_lbl} <- {src_name}"
+        return save_nextgen_history(
+            engine=eng,
+            audio=audio,
+            sr=sr,
+            voice_name=f"{tgt_label} ({mode_lbl})",
+            transcript=transcript_note,
+            engine_tag="seed_vc_v2",
+            settings=body.model_dump(),
+            timings_ms=timings,
+            use_novasr=body.use_novasr,
+            output_format=body.output_format,
+            output_sample_rate=body.output_sample_rate,
+            normalize=body.normalize_output,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class ChatterboxTTSPayload(BaseModel):
+    text: str
+    target_voice: str
+    exaggeration: float = 0.55
+    cfg_weight: float = 0.50
+    temperature: float = 0.80
+    use_novasr: bool = True
+    normalize_output: bool = True
+    output_format: str = "mp3"
+    output_sample_rate: Optional[int] = 48000
+
+
+@app.post("/api/nextgen/chatterbox/tts")
+def api_nextgen_chatterbox_tts(body: ChatterboxTTSPayload):
+    from talknet2.engines.voice_prompts import resolve_voice_prompt, save_nextgen_history
+
+    eng = get_engine()
+    try:
+        tgt_path, tgt_label = resolve_voice_prompt(eng.config, body.target_voice)
+        audio, sr, timings = eng.get_chatterbox_engine().generate_tts(
+            text=body.text,
+            target_voice_path=tgt_path,
+            exaggeration=body.exaggeration,
+            cfg_weight=body.cfg_weight,
+            temperature=body.temperature,
+        )
+        return save_nextgen_history(
+            engine=eng,
+            audio=audio,
+            sr=sr,
+            voice_name=f"{tgt_label} (Chatterbox TTS)",
+            transcript=body.text.strip(),
+            engine_tag="chatterbox_tts",
+            settings=body.model_dump(),
+            timings_ms=timings,
+            use_novasr=body.use_novasr,
+            output_format=body.output_format,
+            output_sample_rate=body.output_sample_rate,
+            normalize=body.normalize_output,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class ChatterboxVCPayload(BaseModel):
+    source_audio_path: str
+    target_voice: str
+    use_novasr: bool = True
+    normalize_output: bool = True
+    output_format: str = "mp3"
+    output_sample_rate: Optional[int] = 48000
+
+
+@app.post("/api/nextgen/chatterbox/vc")
+def api_nextgen_chatterbox_vc(body: ChatterboxVCPayload):
+    from talknet2.engines.voice_prompts import resolve_voice_prompt, save_nextgen_history
+
+    eng = get_engine()
+    try:
+        tgt_path, tgt_label = resolve_voice_prompt(eng.config, body.target_voice)
+        audio, sr, timings = eng.get_chatterbox_engine().convert_vc(
+            source_audio_path=body.source_audio_path,
+            target_voice_path=tgt_path,
+        )
+        src_name = Path(body.source_audio_path).name
+        transcript_note = eng.get_reference_transcript(body.source_audio_path) or f"Chatterbox VC <- {src_name}"
+        return save_nextgen_history(
+            engine=eng,
+            audio=audio,
+            sr=sr,
+            voice_name=f"{tgt_label} (Chatterbox VC)",
+            transcript=transcript_note,
+            engine_tag="chatterbox_vc",
+            settings=body.model_dump(),
+            timings_ms=timings,
+            use_novasr=body.use_novasr,
+            output_format=body.output_format,
+            output_sample_rate=body.output_sample_rate,
+            normalize=body.normalize_output,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 def _browser_url(host: str, port: int) -> str:

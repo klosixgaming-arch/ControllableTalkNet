@@ -25,6 +25,7 @@
     </div>
     <nav class="tabs" id="main-tabs">
       <button class="tab active" data-tab="synth">Synthesize</button>
+      <button class="tab" data-tab="nextgen">Seed-VC &amp; Chatterbox</button>
       <button class="tab" data-tab="history">History</button>
       <button class="tab" data-tab="train">Train Voice</button>
       <button class="tab" data-tab="batch">Batch Script</button>
@@ -195,6 +196,7 @@
             </div>
             <div class="stack">
               <label class="check strong accent-text"><input type="checkbox" id="chk-rvc" /> Enable RVC v2 Enhancement (40/48 kHz)</label>
+              <label class="check strong" title="Skips TalkNet and transcripts completely, converting Reference Audio directly through RVC v2 at 48 kHz."><input type="checkbox" id="chk-direct-rvc" /> Direct RVC (Skip TalkNet, Cleanest on Ref Audio)</label>
               <div class="compact-grid">
                 <label>RVC Model (.pth)
                   <select id="rvc-select" class="input">
@@ -245,6 +247,126 @@
                 <label class="check"><input type="checkbox" id="chk-srec" /> srec (22k)</label>
               </div>
             </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 1B: SEED-VC & CHATTERBOX ==================== -->
+    <section id="tab-nextgen" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>1. Target Voice Prompt (Who to Sound Like)</h2>
+          <div class="badges" id="ng-status-badges"></div>
+        </div>
+        <div class="field-row wrap">
+          <select id="ng-target-voice" class="input grow"></select>
+          <input type="file" id="ng-target-file" accept="audio/*" hidden />
+          <button id="btn-ng-upload-target" class="btn btn-secondary btn-sm" type="button">Upload Target Clip</button>
+          <button id="btn-ng-refresh" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+        </div>
+        <audio id="ng-target-player" controls class="audio-player mt-sm hidden"></audio>
+        <p class="hint">Pick an existing training dataset (auto-builds a clean ~11s prompt from real clips) or upload a clean 5-15s voice sample.</p>
+      </div>
+
+      <div class="card-row mt-md">
+        <div class="card">
+          <div class="card-head">
+            <h2>Seed-VC V2 (Speech + Accent Conversion)</h2>
+          </div>
+          <label>Source Speech / Reference Track
+            <select id="ng-seedvc-source" class="input"></select>
+          </label>
+          <div class="inline-checks mt-sm">
+            <label class="check strong" title="Transfers rhythm, cadence, and accent toward the target voice in addition to timbre."><input type="checkbox" id="ng-seedvc-style" checked /> Convert Accent &amp; Style (V2 AR + CFM)</label>
+            <label class="check"><input type="checkbox" id="ng-seedvc-novasr" checked /> 48 kHz NovaSR Upscale</label>
+          </div>
+          <div class="compact-grid mt-sm">
+            <label class="slider-field">
+              <span class="slider-head"><span>Diffusion Steps</span><b id="lbl-ng-steps">30</b></span>
+              <input type="range" id="rng-ng-steps" min="10" max="60" step="5" value="30" />
+            </label>
+            <label class="slider-field">
+              <span class="slider-head"><span>Similarity CFG</span><b id="lbl-ng-sim">0.70</b></span>
+              <input type="range" id="rng-ng-sim" min="0" max="1.5" step="0.05" value="0.7" />
+            </label>
+            <label class="slider-field">
+              <span class="slider-head"><span>Intelligibility CFG</span><b id="lbl-ng-intel">0.70</b></span>
+              <input type="range" id="rng-ng-intel" min="0" max="1.5" step="0.05" value="0.7" />
+            </label>
+            <label class="slider-field">
+              <span class="slider-head"><span>Length / Pace</span><b id="lbl-ng-len">1.00</b></span>
+              <input type="range" id="rng-ng-len" min="0.7" max="1.4" step="0.05" value="1.0" />
+            </label>
+          </div>
+          <div class="gen-bar mt-sm">
+            <select id="ng-seedvc-fmt" class="input input-sm">
+              <option value="mp3" selected>MP3</option>
+              <option value="wav">WAV</option>
+              <option value="flac">FLAC</option>
+            </select>
+            <button id="btn-run-seedvc" class="btn btn-primary btn-lg grow" type="button">Convert with Seed-VC V2</button>
+          </div>
+          <div id="ng-seedvc-output" class="output-box hidden mt-sm">
+            <div class="output-head">
+              <strong>Seed-VC Output</strong>
+              <div class="timings" id="ng-seedvc-timings"></div>
+              <a id="ng-seedvc-dl" class="btn btn-ghost btn-sm" download>Download</a>
+            </div>
+            <audio id="ng-seedvc-audio" controls class="audio-player mt-sm"></audio>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Chatterbox (Zero-Shot TTS &amp; VC)</h2>
+          </div>
+          <label>Mode
+            <select id="ng-cb-mode" class="input">
+              <option value="tts" selected>Text-to-Speech (Expressive Cloning)</option>
+              <option value="vc">Speech-to-Speech (Convert Reference Audio)</option>
+            </select>
+          </label>
+          <div id="ng-cb-tts-wrap" class="mt-sm">
+            <textarea id="ng-cb-text" rows="3" class="input textarea" placeholder="Type dialogue for Chatterbox to speak in the target voice..."></textarea>
+            <div class="compact-grid mt-sm">
+              <label class="slider-field">
+                <span class="slider-head"><span>Exaggeration</span><b id="lbl-ng-exag">0.55</b></span>
+                <input type="range" id="rng-ng-exag" min="0" max="1.5" step="0.05" value="0.55" />
+              </label>
+              <label class="slider-field">
+                <span class="slider-head"><span>CFG / Pace</span><b id="lbl-ng-cfg">0.50</b></span>
+                <input type="range" id="rng-ng-cfg" min="0" max="1" step="0.05" value="0.5" />
+              </label>
+              <label class="slider-field">
+                <span class="slider-head"><span>Temperature</span><b id="lbl-ng-temp">0.80</b></span>
+                <input type="range" id="rng-ng-temp" min="0.2" max="1.4" step="0.05" value="0.8" />
+              </label>
+            </div>
+          </div>
+          <div id="ng-cb-vc-wrap" class="hidden mt-sm">
+            <label>Source Speech / Reference Track
+              <select id="ng-cb-source" class="input"></select>
+            </label>
+          </div>
+          <div class="inline-checks mt-sm">
+            <label class="check"><input type="checkbox" id="ng-cb-novasr" checked /> 48 kHz NovaSR Upscale</label>
+          </div>
+          <div class="gen-bar mt-sm">
+            <select id="ng-cb-fmt" class="input input-sm">
+              <option value="mp3" selected>MP3</option>
+              <option value="wav">WAV</option>
+              <option value="flac">FLAC</option>
+            </select>
+            <button id="btn-run-chatterbox" class="btn btn-primary btn-lg grow" type="button">Generate with Chatterbox</button>
+          </div>
+          <div id="ng-cb-output" class="output-box hidden mt-sm">
+            <div class="output-head">
+              <strong>Chatterbox Output</strong>
+              <div class="timings" id="ng-cb-timings"></div>
+              <a id="ng-cb-dl" class="btn btn-ghost btn-sm" download>Download</a>
+            </div>
+            <audio id="ng-cb-audio" controls class="audio-player mt-sm"></audio>
           </div>
         </div>
       </div>
@@ -308,6 +430,7 @@
                 <option value="rvc_only">RVC v2 Only (Fastest, No Transcripts Needed)</option>
                 <option value="talknet_only">TalkNet Only (.nemo)</option>
                 <option value="singer_only">TalkNetSinger Only (.nemo)</option>
+                <option value="hifigan_only">Speaker HiFi-GAN Vocoder Fine-Tune Only (22k TalkNet)</option>
               </select>
             </label>
             <label>Quality Preset (Auto-Converges &amp; Saves Best)
@@ -441,8 +564,15 @@
                 RVC Batch Size (0 = Auto)
                 <input type="number" id="train-rvc-batch" class="input" value="0" min="0" max="32" />
               </label>
+              <label title="Epochs when speaker HiFi-GAN fine-tuning runs for 22.05 kHz voices.">
+                HiFi-GAN Fine-Tune Epochs
+                <input type="number" id="train-hifigan-epochs" class="input" value="40" min="1" max="500" />
+              </label>
             </div>
-            <label class="check mt-sm"><input type="checkbox" id="train-auto-stop" checked /> Auto-Stop on Convergence &amp; Restore Best Checkpoint</label>
+            <div class="inline-checks mt-sm">
+              <label class="check"><input type="checkbox" id="train-auto-stop" checked /> Auto-Stop on Convergence &amp; Restore Best Checkpoint</label>
+              <label class="check" title="Fine-tunes the 22.05 kHz HiFi-GAN vocoder on this voice's predicted TalkNet spectrograms to reduce hollow/buzzy artifacts."><input type="checkbox" id="train-finetune-hifigan" /> Fine-Tune Speaker HiFi-GAN (22k Voices)</label>
+            </div>
             <div class="field-row wrap mt-md">
               <button id="btn-train-start" class="btn btn-primary btn-lg">Start Training (Using Clips Above)</button>
             </div>

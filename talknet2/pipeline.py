@@ -83,9 +83,10 @@ class LoadedVoiceBundle:
 @dataclass
 class SynthesisRequest:
     voice_id: str
-    transcript: str
+    transcript: str = ""
     reference_audio_path: Optional[str] = None
     disable_reference: bool = False  # dra
+    direct_rvc: bool = False  # skip TalkNet completely and convert Reference Audio directly via RVC v2
     pitch_shift_semitones: float = 0.0
     speed: float = 1.0  # applies to dra mode or duration scaling
     pitch_extractor: str = "rmvpe"  # rmvpe | fcpe | torchcrepe | legacy
@@ -139,6 +140,8 @@ class ControllableTalkNet2:
         self._srec: Optional[SpectrogramReconstructor] = None
         self._rvc_engine: Optional[RVCEngine] = None
         self._whisper: Optional[WhisperTranscriber] = None
+        self._seed_vc: Optional[Any] = None
+        self._chatterbox: Optional[Any] = None
 
         # LRU voice bundle cache + feature caches
         self._voice_cache: OrderedDict[str, LoadedVoiceBundle] = OrderedDict()
@@ -184,6 +187,22 @@ class ControllableTalkNet2:
             if self._whisper is None:
                 self._whisper = WhisperTranscriber(device=self.device, model_id=self.config.whisper_model)
             return self._whisper
+
+    def get_seed_vc_engine(self):
+        from talknet2.engines.seed_vc_engine import SeedVCEngine
+
+        with self._lock:
+            if self._seed_vc is None:
+                self._seed_vc = SeedVCEngine(device=self.device, cache_dir=self.config.cache_dir)
+            return self._seed_vc
+
+    def get_chatterbox_engine(self):
+        from talknet2.engines.chatterbox_engine import ChatterboxEngine
+
+        with self._lock:
+            if self._chatterbox is None:
+                self._chatterbox = ChatterboxEngine(device=self.device, cache_dir=self.config.cache_dir)
+            return self._chatterbox
 
     def _get_sr_vocoder(self) -> HiFiGANVocoder:
         with self._lock:
@@ -434,10 +453,149 @@ class ControllableTalkNet2:
             self._dur_cache.popitem(last=False)
         return durs, score
 
+    def _generate_direct_rvc(
+        self, req: SynthesisRequest, timings: dict[str, float], t_total: float, save_history: bool
+    ) -> SynthesisResult:
+        """Convert reference audio directly through RVC v2 without running TalkNet or requiring a transcript."""
+        if not req.reference_audio_path:
+            raise ValueError("Reference audio is required for Direct RVC mode.")
+
+        rvc_settings = RVCSettings(**asdict(req.rvc))
+        rvc_settings.enabled = True
+        info = self.models.get_voice(req.voice_id) if (req.voice_id and req.voice_id.strip()) else None
+        if not rvc_settings.model_path and info is not None:
+            rvc_settings.model_path = info.rvc_model
+            rvc_settings.index_path = rvc_settings.index_path or info.rvc_index
+        if not rvc_settings.model_path or not Path(rvc_settings.model_path).exists():
+            raise ValueError("Direct RVC mode requires a paired RVC model or an explicit RVC .pth model selected.")
+
+        t0 = time.perf_counter()
+        audio_48k, _ = load_audio(req.reference_audio_path, target_sr=48000, mono=True)
+        timings["load_ref"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        detected_key: Optional[str] = None
+        detected_scale: Optional[str] = None
+        f0_target_np = np.zeros(0, dtype=np.float32)
+        locked_f0: Optional[np.ndarray] = None
+
+        has_custom_f0 = req.custom_f0_hz is not None and len(req.custom_f0_hz) > 0
+        if has_custom_f0 or req.autotune.enabled:
+            target_frames = max(1, len(audio_48k) // 480)
+            t0 = time.perf_counter()
+            if has_custom_f0:
+                f0_np = _resample_f0_contour(np.asarray(req.custom_f0_hz, dtype=np.float32), target_frames)
+            else:
+                f0_np = (
+                    self.get_pitch_extractor()
+                    .extract_talknet_f0(
+                        audio_48k,
+                        method=req.pitch_extractor,
+                        hop_length=480,
+                        sr=48000,
+                        target_frames=target_frames,
+                    )
+                    .f0_voiced.copy()
+                )
+            timings["pitch"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            if req.pitch_shift_semitones != 0.0:
+                factor = 2.0 ** (float(req.pitch_shift_semitones) / 12.0)
+                f0_np = np.where(f0_np > 0.0, f0_np * factor, 0.0).astype(np.float32)
+            if req.autotune.enabled:
+                f0_np, at_meta = autotune_f0_contour(f0_np, req.autotune, frame_rate_hz=100.0)
+                detected_key, detected_scale = at_meta["key"], at_meta["scale"]
+            else:
+                detected_key, detected_scale = detect_key_and_scale(f0_np, frame_rate_hz=100.0)
+            f0_target_np = f0_np
+            locked_f0 = f0_np
+            rvc_settings.f0_lock = True
+        elif req.pitch_shift_semitones != 0.0:
+            rvc_settings.f0_up_key = float(rvc_settings.f0_up_key) + float(req.pitch_shift_semitones)
+
+        t0 = time.perf_counter()
+        audio, out_sr = self.get_rvc_engine().convert(
+            audio_48k,
+            48000,
+            rvc_settings,
+            locked_f0_hz=locked_f0,
+            locked_f0_frame_rate=100.0,
+        )
+        timings["rvc"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        if req.normalize_output:
+            audio = normalize_loudness(audio, target_peak_db=-1.0)
+        timings["total"] = round((time.perf_counter() - t_total) * 1000.0, 1)
+
+        base_name = info.name if info is not None else Path(rvc_settings.model_path).stem
+        out_id = f"{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        out_path_str = ""
+        arpa = "(Direct RVC - TalkNet skipped)"
+        transcript_label = (req.transcript or "").strip() or f"Direct RVC <- {Path(req.reference_audio_path).name}"
+        if save_history:
+            out_dir = Path(self.config.outputs_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ext = req.output_format.lower().lstrip(".")
+            out_bytes, _ = save_audio_bytes(audio, out_sr, fmt=ext, target_sr=req.output_sample_rate)
+            out_file = out_dir / f"{out_id}.{ext}"
+            out_file.write_bytes(out_bytes)
+            out_path_str = str(out_file)
+            meta = {
+                "id": out_id,
+                "timestamp": int(time.time()),
+                "voice_id": req.voice_id or base_name,
+                "voice_name": f"{base_name} (Direct RVC)",
+                "transcript": transcript_label,
+                "arpa": arpa,
+                "filename": out_file.name,
+                "sample_rate": req.output_sample_rate or out_sr,
+                "native_sample_rate": out_sr,
+                "duration_sec": round(len(audio) / float(out_sr), 2),
+                "timings_ms": timings,
+                "used_rvc": True,
+                "settings": {
+                    "voice_id": req.voice_id,
+                    "transcript": req.transcript,
+                    "reference_audio_path": req.reference_audio_path,
+                    "disable_reference": False,
+                    "direct_rvc": True,
+                    "pitch_shift_semitones": req.pitch_shift_semitones,
+                    "speed": req.speed,
+                    "pitch_extractor": req.pitch_extractor,
+                    "autotune": asdict(req.autotune),
+                    "use_srec": req.use_srec,
+                    "use_superres": req.use_superres,
+                    "superres_mode": req.superres_mode,
+                    "fix_ay_diphthongs": req.fix_ay_diphthongs,
+                    "rvc": asdict(rvc_settings),
+                },
+            }
+            (out_dir / f"{out_id}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        if save_history and req.reference_audio_path and (req.transcript or "").strip():
+            self.save_reference_transcript(req.reference_audio_path, req.transcript)
+
+        return SynthesisResult(
+            id=out_id,
+            audio=audio,
+            sample_rate=out_sr,
+            arpa=arpa,
+            timings_ms=timings,
+            detected_key=detected_key,
+            detected_scale=detected_scale,
+            align_score=None,
+            f0_used_hz=f0_target_np.tolist(),
+            output_path=out_path_str,
+            used_rvc=True,
+            native_sample_rate=out_sr,
+            frame_rate_hz=100.0,
+        )
+
     def generate(self, req: SynthesisRequest, save_history: bool = True) -> SynthesisResult:
         """Run full ControllableTalkNet 2.0 synthesis pipeline with detailed stage timings."""
         timings: dict[str, float] = {}
         t_total = time.perf_counter()
+
+        if req.direct_rvc:
+            return self._generate_direct_rvc(req, timings, t_total, save_history)
 
         if not req.transcript or not req.transcript.strip():
             raise ValueError("Transcript cannot be empty.")

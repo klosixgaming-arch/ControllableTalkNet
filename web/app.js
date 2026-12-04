@@ -109,6 +109,7 @@ $$("#main-tabs .tab").forEach((btn) => {
     $$(".tab-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     $(`#tab-${btn.dataset.tab}`).classList.add("active");
+    if (btn.dataset.tab === "nextgen") loadNextgenStatus();
     if (btn.dataset.tab === "history") loadHistory();
     if (btn.dataset.tab === "train") {
       loadTrainProjects();
@@ -256,9 +257,19 @@ async function loadRvcModels() {
 async function loadReferences() {
   const data = await api("/api/references");
   state.references = data.files || [];
-  $("#ref-select").innerHTML =
+  const opts =
     `<option value="">-- Select uploaded / recorded reference --</option>` +
     state.references.map((f) => `<option value="${f.path}">${f.name} (${f.size_kb} KB)</option>`).join("");
+  $("#ref-select").innerHTML = opts;
+  ["#ng-seedvc-source", "#ng-cb-source"].forEach((sel) => {
+    const el = $(sel);
+    if (!el) return;
+    const prev = el.value;
+    el.innerHTML = opts;
+    if (prev && state.references.some((f) => f.path === prev)) el.value = prev;
+    else if (state.refPath && state.references.some((f) => f.path === state.refPath)) el.value = state.refPath;
+    else if (state.references.length) el.value = state.references[0].path;
+  });
 }
 
 function onVoiceSelected() {
@@ -310,8 +321,23 @@ if ($("#batch-voice")) {
 }
 $("#btn-refresh-voices").addEventListener("click", () => { loadVoices(); loadRvcModels(); });
 $("#chk-dra").addEventListener("change", (e) => {
+  if (e.target.checked && $("#chk-direct-rvc")) $("#chk-direct-rvc").checked = false;
   $("#ref-card").style.opacity = e.target.checked ? "0.45" : "1";
 });
+if ($("#chk-direct-rvc")) {
+  $("#chk-direct-rvc").addEventListener("change", (e) => {
+    if (e.target.checked) {
+      $("#chk-rvc").checked = true;
+      $("#chk-dra").checked = false;
+      $("#ref-card").style.opacity = "1";
+    }
+  });
+}
+if ($("#chk-rvc")) {
+  $("#chk-rvc").addEventListener("change", (e) => {
+    if (!e.target.checked && $("#chk-direct-rvc")) $("#chk-direct-rvc").checked = false;
+  });
+}
 
 if ($("#btn-toggle-pianoroll")) {
   $("#btn-toggle-pianoroll").addEventListener("click", () => {
@@ -672,19 +698,23 @@ async function doGenerate() {
   const voice_id = $("#voice-select").value;
   const transcript = $("#transcript").value.trim();
   const disable_reference = $("#chk-dra").checked;
-  if (!voice_id) return alert("Select a voice first.");
-  if (!transcript) return alert("Enter a transcript.");
+  const direct_rvc = !!($("#chk-direct-rvc") && $("#chk-direct-rvc").checked);
+  if (!direct_rvc && !voice_id) return alert("Select a voice first.");
+  if (direct_rvc && !voice_id && !$("#rvc-select").value) return alert("Select a voice with paired RVC or choose an RVC .pth model.");
+  if (!direct_rvc && !transcript) return alert("Enter a transcript.");
+  if (direct_rvc && !state.refPath) return alert("Direct RVC requires selecting or uploading Reference Audio first.");
   if (!disable_reference && !state.refPath) return alert("Select/upload reference audio, or enable Text-Only (DRA).");
 
   const btn = $("#btn-generate");
   btn.disabled = true;
-  btn.textContent = "Generating...";
+  btn.textContent = direct_rvc ? "Converting via Direct RVC..." : "Generating...";
   try {
     const payload = {
-      voice_id,
+      voice_id: voice_id || "",
       transcript,
-      reference_audio_path: disable_reference ? null : state.refPath,
-      disable_reference,
+      reference_audio_path: disable_reference && !direct_rvc ? null : state.refPath,
+      disable_reference: direct_rvc ? false : disable_reference,
+      direct_rvc,
       pitch_shift_semitones: parseFloat($("#rng-shift").value),
       speed: parseFloat($("#num-speed").value || "1.0"),
       pitch_extractor: $("#pitch-extractor").value,
@@ -838,6 +868,7 @@ function renderHistoryList() {
       }
       $("#chk-fix-ay").checked = s.fix_ay_diphthongs !== false;
       onVoiceSelected();
+      if ($("#chk-direct-rvc")) $("#chk-direct-rvc").checked = !!s.direct_rvc;
       if (s.autotune) {
         $("#chk-autotune").checked = !!s.autotune.enabled;
         $("#at-mode").value = s.autotune.mode || "pre";
@@ -1216,6 +1247,8 @@ function buildTrainRequestBody(name) {
     rvc_sample_rate: parseInt($("#train-rvc-sr").value || "48000", 10),
     rvc_batch_size: parseInt($("#train-rvc-batch").value || "0", 10),
     rvc_pretrain: $("#train-rvc-pretrain")?.value || "titan",
+    finetune_hifigan: !!($("#train-finetune-hifigan") && $("#train-finetune-hifigan").checked),
+    hifigan_epochs: parseInt($("#train-hifigan-epochs")?.value || "40", 10),
     train_device: $("#train-device")?.value || "same",
   };
 }
@@ -1749,10 +1782,208 @@ function renderSessionsTable() {
   });
 }
 
+// ---------------- Seed-VC & Chatterbox Engines ----------------
+function updateNextgenTargetPreview() {
+  const sel = $("#ng-target-voice");
+  const player = $("#ng-target-player");
+  if (!sel || !player) return;
+  const val = sel.value;
+  if (!val) {
+    player.classList.add("hidden");
+    return;
+  }
+  player.src = `/api/nextgen/voice-prompts/file?prompt_id=${encodeURIComponent(val)}`;
+  player.classList.remove("hidden");
+}
+
+async function loadNextgenStatus() {
+  try {
+    const data = await api("/api/nextgen/status");
+    const badges = [];
+    const sv = data.seedvc || {};
+    const cb = data.chatterbox || {};
+    badges.push(
+      sv.installed
+        ? `<span class="badge badge-dra">Seed-VC V2 Ready</span>`
+        : `<span class="badge badge-flag">Seed-VC Missing: ${(sv.missing_packages || []).join(", ")}</span>`
+    );
+    badges.push(
+      cb.installed
+        ? `<span class="badge badge-48k">Chatterbox Ready</span>`
+        : `<span class="badge badge-flag">Chatterbox Missing: ${(cb.missing_packages || []).join(", ")}</span>`
+    );
+    if ($("#ng-status-badges")) $("#ng-status-badges").innerHTML = badges.join(" ");
+
+    const sel = $("#ng-target-voice");
+    if (sel) {
+      const prompts = data.voice_prompts || [];
+      const prev = sel.value;
+      sel.innerHTML = prompts.length
+        ? prompts.map((p) => `<option value="${p.id}">${p.label}</option>`).join("")
+        : `<option value="">-- Upload a 5-15s target voice sample above --</option>`;
+      if (prev && prompts.some((p) => p.id === prev)) sel.value = prev;
+      updateNextgenTargetPreview();
+    }
+  } catch (_) {}
+}
+
+[
+  ["#rng-ng-steps", "#lbl-ng-steps", 0],
+  ["#rng-ng-sim", "#lbl-ng-sim", 2],
+  ["#rng-ng-intel", "#lbl-ng-intel", 2],
+  ["#rng-ng-len", "#lbl-ng-len", 2],
+  ["#rng-ng-exag", "#lbl-ng-exag", 2],
+  ["#rng-ng-cfg", "#lbl-ng-cfg", 2],
+  ["#rng-ng-temp", "#lbl-ng-temp", 2],
+].forEach(([rng, lbl, dec]) => {
+  const el = $(rng);
+  if (el) {
+    el.addEventListener("input", () => {
+      if ($(lbl)) $(lbl).textContent = dec > 0 ? parseFloat(el.value).toFixed(dec) : el.value;
+    });
+  }
+});
+
+if ($("#ng-target-voice")) $("#ng-target-voice").addEventListener("change", updateNextgenTargetPreview);
+if ($("#btn-ng-refresh")) $("#btn-ng-refresh").addEventListener("click", () => { loadNextgenStatus(); loadReferences(); });
+if ($("#btn-ng-upload-target") && $("#ng-target-file")) {
+  $("#btn-ng-upload-target").addEventListener("click", () => $("#ng-target-file").click());
+  $("#ng-target-file").addEventListener("change", async () => {
+    const f = $("#ng-target-file").files[0];
+    if (!f) return;
+    const fd = new FormData();
+    fd.append("file", f, f.name);
+    const res = await api("/api/nextgen/voice-prompts/upload", { method: "POST", body: fd });
+    await loadNextgenStatus();
+    if ($("#ng-target-voice") && res.id) {
+      $("#ng-target-voice").value = res.id;
+      updateNextgenTargetPreview();
+    }
+  });
+}
+
+if ($("#ng-cb-mode")) {
+  $("#ng-cb-mode").addEventListener("change", () => {
+    const isVc = $("#ng-cb-mode").value === "vc";
+    if ($("#ng-cb-tts-wrap")) $("#ng-cb-tts-wrap").classList.toggle("hidden", isVc);
+    if ($("#ng-cb-vc-wrap")) $("#ng-cb-vc-wrap").classList.toggle("hidden", !isVc);
+  });
+}
+
+if ($("#btn-run-seedvc")) {
+  $("#btn-run-seedvc").addEventListener("click", async () => {
+    const target_voice = $("#ng-target-voice")?.value;
+    const source_audio_path = $("#ng-seedvc-source")?.value || state.refPath;
+    if (!target_voice) return alert("Select or upload a Target Voice Prompt first.");
+    if (!source_audio_path) return alert("Select or upload a Source Reference Audio file first.");
+    const btn = $("#btn-run-seedvc");
+    btn.disabled = true;
+    btn.textContent = "Converting (Seed-VC V2)...";
+    try {
+      const res = await api("/api/nextgen/seedvc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_audio_path,
+          target_voice,
+          convert_style: !!$("#ng-seedvc-style")?.checked,
+          diffusion_steps: parseInt($("#rng-ng-steps")?.value || "30", 10),
+          similarity_cfg_rate: parseFloat($("#rng-ng-sim")?.value || "0.7"),
+          intelligibility_cfg_rate: parseFloat($("#rng-ng-intel")?.value || "0.7"),
+          length_adjust: parseFloat($("#rng-ng-len")?.value || "1.0"),
+          use_novasr: !!$("#ng-seedvc-novasr")?.checked,
+          output_format: $("#ng-seedvc-fmt")?.value || "mp3",
+          output_sample_rate: 48000,
+        }),
+      });
+      $("#ng-seedvc-output").classList.remove("hidden");
+      $("#ng-seedvc-audio").src = res.audio_url;
+      $("#ng-seedvc-audio").play().catch(() => {});
+      $("#ng-seedvc-dl").href = res.audio_url;
+      $("#ng-seedvc-dl").download = res.filename;
+      $("#ng-seedvc-timings").textContent = `${res.duration_sec}s · ${res.sample_rate} Hz · ${res.timings_ms?.total || "--"}ms`;
+      loadHistory();
+    } catch (err) {
+      alert(`Seed-VC error: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Convert with Seed-VC V2";
+    }
+  });
+}
+
+if ($("#btn-run-chatterbox")) {
+  $("#btn-run-chatterbox").addEventListener("click", async () => {
+    const target_voice = $("#ng-target-voice")?.value;
+    if (!target_voice) return alert("Select or upload a Target Voice Prompt first.");
+    const mode = $("#ng-cb-mode")?.value || "tts";
+    const btn = $("#btn-run-chatterbox");
+    btn.disabled = true;
+    btn.textContent = mode === "tts" ? "Generating TTS (Chatterbox)..." : "Converting Audio (Chatterbox VC)...";
+    try {
+      let res;
+      const fmt = $("#ng-cb-fmt")?.value || "mp3";
+      const use_novasr = !!$("#ng-cb-novasr")?.checked;
+      if (mode === "tts") {
+        const text = ($("#ng-cb-text")?.value || $("#transcript")?.value || "").trim();
+        if (!text) {
+          btn.disabled = false;
+          btn.textContent = "Generate with Chatterbox";
+          return alert("Enter text in the Chatterbox textbox first.");
+        }
+        res = await api("/api/nextgen/chatterbox/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text,
+            target_voice,
+            exaggeration: parseFloat($("#rng-ng-exag")?.value || "0.55"),
+            cfg_weight: parseFloat($("#rng-ng-cfg")?.value || "0.50"),
+            temperature: parseFloat($("#rng-ng-temp")?.value || "0.80"),
+            use_novasr,
+            output_format: fmt,
+            output_sample_rate: 48000,
+          }),
+        });
+      } else {
+        const source_audio_path = $("#ng-cb-source")?.value || state.refPath;
+        if (!source_audio_path) {
+          btn.disabled = false;
+          btn.textContent = "Generate with Chatterbox";
+          return alert("Select or upload a Source Reference Audio file first.");
+        }
+        res = await api("/api/nextgen/chatterbox/vc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            source_audio_path,
+            target_voice,
+            use_novasr,
+            output_format: fmt,
+            output_sample_rate: 48000,
+          }),
+        });
+      }
+      $("#ng-cb-output").classList.remove("hidden");
+      $("#ng-cb-audio").src = res.audio_url;
+      $("#ng-cb-audio").play().catch(() => {});
+      $("#ng-cb-dl").href = res.audio_url;
+      $("#ng-cb-dl").download = res.filename;
+      $("#ng-cb-timings").textContent = `${res.duration_sec}s · ${res.sample_rate} Hz · ${res.timings_ms?.total || "--"}ms`;
+      loadHistory();
+    } catch (err) {
+      alert(`Chatterbox error: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Generate with Chatterbox";
+    }
+  });
+}
+
 // ---------------- Boot ----------------
 (async () => {
   initTheme();
   await initSystem();
-  await Promise.all([loadVoices(), loadRvcModels(), loadReferences(), loadHistory(), loadTrainProjects()]);
+  await Promise.all([loadVoices(), loadRvcModels(), loadReferences(), loadHistory(), loadTrainProjects(), loadNextgenStatus()]);
   drawPianoRoll();
 })();
