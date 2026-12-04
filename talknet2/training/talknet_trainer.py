@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import shutil
 import threading
 import zipfile
@@ -1016,6 +1017,29 @@ def train_voice_pipeline(
             if hifi_src is not None and not (out_voice_dir / "hifiganmodel").exists():
                 shutil.copy2(hifi_src, out_voice_dir / "hifiganmodel")
 
+    def _write_talknet_meta(rvc_p: Optional[Path] = None, rvc_i: Optional[Path] = None) -> None:
+        meta = {
+            "name": voice_name.strip() or slug,
+            "source": "trained",
+            "is_singing": want_singer,
+            "sample_rate": target_talknet_sr,
+            "vocoder_type": "bigvgan_48k" if is_48k else "hifigan",
+            "rvc_model": str(rvc_p) if rvc_p else None,
+            "rvc_index": str(rvc_i) if rvc_i else None,
+            "notes": f"Trained with ControllableTalkNet 2.0 ({train_cfg.mode}, {train_cfg.preset}, {target_talknet_sr // 1000} kHz)",
+        }
+        meta_path = out_voice_dir / "talknet2_meta.json"
+        tmp_meta = meta_path.with_suffix(".json.tmp")
+        with open(tmp_meta, "w", encoding="utf-8") as f:
+            f.write(json.dumps(meta, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        tmp_meta.replace(meta_path)
+
+    if want_talknet:
+        # Persist TalkNet metadata immediately after Part 1 so the voice remains usable even if Part 2 is interrupted
+        _write_talknet_meta()
+
     # ------------------------------------------------------------------
     # PART 2: RVC v2 training on 48 kHz master clips (after TalkNet or standalone!)
     # ------------------------------------------------------------------
@@ -1049,17 +1073,7 @@ def train_voice_pipeline(
         result_info["rvc_index"] = str(rvc_idx) if rvc_idx else None
 
     if want_talknet:
-        meta = {
-            "name": voice_name.strip() or slug,
-            "source": "trained",
-            "is_singing": want_singer,
-            "sample_rate": target_talknet_sr,
-            "vocoder_type": "bigvgan_48k" if is_48k else "hifigan",
-            "rvc_model": str(rvc_pth) if rvc_pth else None,
-            "rvc_index": str(rvc_idx) if rvc_idx else None,
-            "notes": f"Trained with ControllableTalkNet 2.0 ({train_cfg.mode}, {train_cfg.preset}, {target_talknet_sr // 1000} kHz)",
-        }
-        (out_voice_dir / "talknet2_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        _write_talknet_meta(rvc_pth, rvc_idx)
 
     emit("complete", f"Training complete! Voice '{voice_name}' is ready to use.", progress=1.0)
     return result_info

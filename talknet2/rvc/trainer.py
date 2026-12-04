@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -237,7 +238,10 @@ def export_rvc_inference_checkpoint(
         "f0": 1,
         "version": "v2",
     }
-    torch.save(payload, tmp_pth)
+    with open(tmp_pth, "wb") as f:
+        torch.save(payload, f)
+        f.flush()
+        os.fsync(f.fileno())
     tmp_pth.replace(out_pth)
     return out_pth
 

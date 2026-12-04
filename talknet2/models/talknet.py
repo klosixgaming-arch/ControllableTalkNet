@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import tarfile
 from pathlib import Path
 from typing import Any, Optional
@@ -515,14 +516,17 @@ def save_talknet_nemo(model: nn.Module, cfg: dict[str, Any], out_path: str | Pat
     torch.save(raw_sd, weights_buf)
     weights_bytes = weights_buf.getvalue()
 
-    with tarfile.open(tmp_path, "w") as tf:
-        ti_cfg = tarfile.TarInfo(name="./model_config.yaml")
-        ti_cfg.size = len(cfg_bytes)
-        tf.addfile(ti_cfg, io.BytesIO(cfg_bytes))
+    with open(tmp_path, "wb") as f:
+        with tarfile.open(fileobj=f, mode="w") as tf:
+            ti_cfg = tarfile.TarInfo(name="./model_config.yaml")
+            ti_cfg.size = len(cfg_bytes)
+            tf.addfile(ti_cfg, io.BytesIO(cfg_bytes))
 
-        ti_w = tarfile.TarInfo(name="./model_weights.ckpt")
-        ti_w.size = len(weights_bytes)
-        tf.addfile(ti_w, io.BytesIO(weights_bytes))
+            ti_w = tarfile.TarInfo(name="./model_weights.ckpt")
+            ti_w.size = len(weights_bytes)
+            tf.addfile(ti_w, io.BytesIO(weights_bytes))
+        f.flush()
+        os.fsync(f.fileno())
 
     tmp_path.replace(out_path)
     return out_path
