@@ -33,6 +33,7 @@ def _default_extra_model_dirs() -> list[str]:
 @dataclass
 class AppConfig:
     device: str = "auto"
+    train_device: str = "same"  # "same" = follow device, or explicit e.g. "cuda:1", "xpu:0", "cpu"
     models_dir: str = str(ROOT_DIR / "models")
     extra_model_dirs: list[str] = field(default_factory=_default_extra_model_dirs)
     rvc_models_dir: str = str(ROOT_DIR / "models" / "rvc")
@@ -44,7 +45,7 @@ class AppConfig:
     default_pitch_extractor: str = "rmvpe"  # rmvpe | fcpe | torchcrepe
     lru_voice_cache_size: int = 3
     use_onnx_inference: bool = False  # Auto-recommended on DirectML/CPU
-    whisper_model: str = "openai/whisper-small"
+    whisper_model: str = "openai/whisper-large-v3-turbo"
     host: str = "127.0.0.1"
     port: int = 8050
 

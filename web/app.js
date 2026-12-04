@@ -17,6 +17,9 @@ const state = {
   trainPollTimer: null,
   trainClips: [],
   lastTrainedResult: null,
+  lastLossHistory: [],
+  lastLossMetrics: null,
+  accelerators: [],
 };
 
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
@@ -43,6 +46,9 @@ function applyTheme(mode) {
   const sel = $("#theme-select");
   if (sel) sel.value = m;
   if (typeof drawPianoRoll === "function" && $("#pitch-canvas")) drawPianoRoll();
+  if (typeof drawLossChart === "function" && state.lastLossHistory.length) {
+    drawLossChart(state.lastLossHistory, state.lastLossMetrics);
+  }
 }
 
 function initTheme() {
@@ -57,6 +63,9 @@ function initTheme() {
     const onSysChange = () => {
       if (!document.documentElement.dataset.theme) {
         if (typeof drawPianoRoll === "function" && $("#pitch-canvas")) drawPianoRoll();
+        if (typeof drawLossChart === "function" && state.lastLossHistory.length) {
+          drawLossChart(state.lastLossHistory, state.lastLossMetrics);
+        }
       }
     };
     if (systemLightQuery.addEventListener) systemLightQuery.addEventListener("change", onSysChange);
@@ -96,23 +105,66 @@ $$("#main-tabs .tab").forEach((btn) => {
     $$(".tab-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     $(`#tab-${btn.dataset.tab}`).classList.add("active");
-    if (btn.dataset.tab === "train") loadTrainProjects();
+    if (btn.dataset.tab === "train") {
+      loadTrainProjects();
+      syncActiveTrainJob();
+    }
     if (btn.dataset.tab === "models") renderModelsTable();
   });
 });
 
 // ---------------- System Init ----------------
+function populateGpuSelectors(sys, cfg) {
+  const accels = sys.accelerators || [];
+  state.accelerators = accels;
+  const gpuAccels = accels.filter((a) => a.backend !== "cpu");
+  const bestGpu = gpuAccels.slice().sort((a, b) => (b.total_memory_gb || 0) - (a.total_memory_gb || 0))[0] || accels[0];
+  const autoLabel = bestGpu ? `Auto (Best: ${bestGpu.name})` : "Auto (Best Available)";
+
+  const appOpts =
+    `<option value="auto">${autoLabel}</option>` +
+    accels.map((a) => `<option value="${a.device_id}">${a.label}</option>`).join("");
+  const trainOpts =
+    `<option value="same">Same as App GPU (${sys.active_device} - ${sys.active_name})</option>` +
+    accels.map((a) => `<option value="${a.device_id}">${a.label}</option>`).join("");
+
+  const setValSafe = (el, desired, fallback) => {
+    if (!el) return;
+    const has = Array.from(el.options).some((o) => o.value === desired);
+    el.value = has ? desired : fallback;
+  };
+
+  if ($("#topbar-gpu-select")) {
+    $("#topbar-gpu-select").innerHTML = appOpts;
+    setValSafe($("#topbar-gpu-select"), cfg.device || "auto", "auto");
+  }
+  if ($("#cfg-device")) {
+    $("#cfg-device").innerHTML = appOpts;
+    setValSafe($("#cfg-device"), cfg.device || "auto", "auto");
+  }
+  if ($("#cfg-train-device")) {
+    $("#cfg-train-device").innerHTML = trainOpts;
+    setValSafe($("#cfg-train-device"), cfg.train_device || "same", "same");
+  }
+  if ($("#train-device")) {
+    $("#train-device").innerHTML = trainOpts;
+    setValSafe($("#train-device"), cfg.train_device || "same", "same");
+  }
+}
+
 async function initSystem() {
   const data = await api("/api/system");
   const sys = data.system;
   const cfg = data.config;
 
-  const mem = sys.active_memory_gb ? ` · ${sys.active_memory_gb} GB${sys.is_shared_memory ? " shared" : ""}` : "";
-  $("#hw-pill").textContent = `${sys.active_backend.toUpperCase()} · ${sys.active_name}${mem}`;
+  populateGpuSelectors(sys, cfg);
 
+  const wb = $("#hw-warnings");
   if (sys.warnings && sys.warnings.length) {
-    $("#hw-warnings").textContent = sys.warnings.join(" | ");
-    $("#hw-warnings").classList.remove("hidden");
+    wb.textContent = sys.warnings.join(" | ");
+    wb.classList.remove("hidden");
+  } else {
+    wb.classList.add("hidden");
   }
 
   // Populate keys & scales
@@ -123,10 +175,29 @@ async function initSystem() {
 
   // System config tab
   $("#sys-info-pre").textContent = JSON.stringify(sys, null, 2);
-  $("#cfg-device").value = cfg.device || "auto";
-  $("#cfg-whisper").value = cfg.whisper_model || "openai/whisper-small";
+  $("#cfg-whisper").value = cfg.whisper_model || "openai/whisper-large-v3-turbo";
   $("#cfg-extra-dirs").value = (cfg.extra_model_dirs || []).join("\n");
   $("#cfg-onnx").checked = !!cfg.use_onnx_inference;
+}
+
+if ($("#topbar-gpu-select")) {
+  $("#topbar-gpu-select").addEventListener("change", async () => {
+    const dev = $("#topbar-gpu-select").value;
+    $("#topbar-gpu-select").disabled = true;
+    try {
+      await api("/api/system/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device: dev }),
+      });
+      await initSystem();
+      await loadVoices();
+    } catch (err) {
+      alert(`Failed to switch GPU: ${err.message}`);
+    } finally {
+      $("#topbar-gpu-select").disabled = false;
+    }
+  });
 }
 
 async function loadVoices() {
@@ -709,14 +780,49 @@ $("#train-existing-projects").addEventListener("change", async (e) => {
 });
 
 async function uploadTrainFiles(fileList) {
-  const name = getProjectName();
+  let name = $("#train-project-name").value.trim();
+  if (!name && fileList.length) {
+    const stem = fileList[0].name
+      .replace(/\.[^/.]+$/, "")
+      .replace(/[^A-Za-z0-9_-]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    name = stem || "MyVoice";
+    $("#train-project-name").value = name;
+  }
   if (!name) return;
   const fd = new FormData();
   for (const f of fileList) fd.append("files", f, f.name);
   $("#train-stats-bar").textContent = `Uploading ${fileList.length} file(s)...`;
-  const res = await api(`/api/train/projects/${encodeURIComponent(name)}/upload`, { method: "POST", body: fd });
-  renderTrainStats(res.stats);
-  loadTrainProjects();
+  try {
+    const res = await api(`/api/train/projects/${encodeURIComponent(name)}/upload`, { method: "POST", body: fd });
+    renderTrainStats(res.stats);
+    loadTrainProjects();
+  } finally {
+    if (trainFileIn) trainFileIn.value = "";
+  }
+}
+
+if ($("#btn-toggle-advanced")) {
+  $("#btn-toggle-advanced").addEventListener("click", () => {
+    const drawer = $("#advanced-train-drawer");
+    const isHidden = drawer.classList.toggle("hidden");
+    $("#btn-toggle-advanced").innerHTML = isHidden ? "Advanced Train &#9662;" : "Hide Advanced &#9652;";
+    $("#btn-toggle-advanced").setAttribute("aria-expanded", String(!isHidden));
+  });
+}
+
+if ($("#train-device")) {
+  $("#train-device").addEventListener("change", async () => {
+    const td = $("#train-device").value;
+    if ($("#cfg-train-device")) $("#cfg-train-device").value = td;
+    try {
+      await api("/api/system/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ train_device: td }),
+      });
+    } catch (_) {}
+  });
 }
 
 function updateTrainStepper(stats) {
@@ -819,7 +925,11 @@ $("#btn-train-transcribe").addEventListener("click", async () => {
   await api(`/api/train/projects/${encodeURIComponent(name)}/transcribe`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ language: "en", score_alignment: true }),
+    body: JSON.stringify({
+      language: "en",
+      score_alignment: true,
+      train_device: $("#train-device")?.value || "same",
+    }),
   });
   startPollingTrainJob();
 });
@@ -831,9 +941,14 @@ function buildTrainRequestBody(name) {
     preset: $("#train-preset").value,
     talknet_sample_rate: parseInt($("#train-talknet-sr").value || "48000", 10),
     warmstart_voice_id: $("#train-warmstart").value || null,
+    spect_epochs: parseInt($("#train-spect-epochs")?.value || "0", 10),
+    rvc_epochs: parseInt($("#train-rvc-epochs")?.value || "0", 10),
+    early_stop_patience: parseInt($("#train-patience")?.value || "0", 10),
+    auto_stop: $("#train-auto-stop") ? $("#train-auto-stop").checked : true,
     batch_size: parseInt($("#train-batch").value || "0", 10),
     rvc_sample_rate: parseInt($("#train-rvc-sr").value || "48000", 10),
     rvc_batch_size: parseInt($("#train-rvc-batch").value || "0", 10),
+    train_device: $("#train-device")?.value || "same",
   };
 }
 
@@ -867,6 +982,17 @@ $("#btn-train-start").addEventListener("click", async () => {
   }
 });
 
+if ($("#btn-train-stop-early")) {
+  $("#btn-train-stop-early").addEventListener("click", async () => {
+    $("#btn-train-stop-early").disabled = true;
+    $("#btn-train-stop-early").textContent = "Stopping Early...";
+    try {
+      await api("/api/train/stop-early", { method: "POST" });
+      $("#train-job-msg").textContent = "Finishing current epoch cleanly and restoring best checkpoint...";
+    } catch (_) {}
+  });
+}
+
 $("#btn-train-cancel").addEventListener("click", async () => {
   await api("/api/train/cancel", { method: "POST" });
 });
@@ -885,33 +1011,165 @@ $("#btn-test-trained").addEventListener("click", () => {
   if (synthTab) synthTab.click();
 });
 
-function drawLossChart(history) {
+function drawLossChart(history, metrics = null) {
   const c = $("#loss-canvas");
+  if (!c) return;
   const ctx = c.getContext("2d");
   ctx.clearRect(0, 0, c.width, c.height);
-  if (!history || history.length < 2) return;
+  const sumEl = $("#loss-summary");
+  if (!history || !history.length) {
+    if (sumEl) sumEl.textContent = "";
+    return;
+  }
+
+  // Scope chart to the active stage so warmup spikes don't flatten fine-tune curves
+  const curStage = history[history.length - 1].stage;
+  const pts = history.filter((h) => h.stage === curStage);
+  if (pts.length < 1) return;
+
+  const last = pts[pts.length - 1];
+  const m = metrics || last;
+  if (sumEl) {
+    const valPts = pts.filter((p) => p.val_loss != null);
+    const latestVal = m.val_loss ?? (valPts.length ? valPts[valPts.length - 1].val_loss : null);
+    const parts = [
+      `Stage: ${curStage}`,
+      `Ep ${m.epoch ?? last.epoch}/${m.total_epochs ?? last.total_epochs ?? "?"}`,
+      `Train: ${Number(last.loss).toFixed(4)}`,
+    ];
+    if (latestVal != null) parts.push(`Val: ${Number(latestVal).toFixed(4)}`);
+    if (m.best_loss != null && m.best_epoch != null) parts.push(`Best: ${Number(m.best_loss).toFixed(4)}@${m.best_epoch}`);
+    if (m.max_patience && m.patience != null) parts.push(`Wait: ${m.patience}/${m.max_patience}`);
+    if (m.lr != null) parts.push(`LR: ${Number(m.lr).toExponential(1)}`);
+    sumEl.textContent = parts.join(" | ");
+  }
+
+  if (pts.length < 2) return;
+
   const light = isLightTheme();
-  const vals = history.map((h) => h.loss);
-  const minV = Math.min(...vals);
-  const maxV = Math.max(...vals, minV + 1e-4);
-  ctx.strokeStyle = light ? "#0284c7" : "#22d3ee";
+  const trainVals = pts.map((h) => h.loss);
+  const valPts = pts.map((h, i) => ({ i, v: h.val_loss, ep: h.epoch })).filter((p) => p.v != null);
+  const allVals = trainVals.concat(valPts.map((p) => p.v));
+  const minV = Math.min(...allVals);
+  const maxV = Math.max(...allVals, minV + 1e-4);
+
+  const padL = 52, padR = 14, padT = 22, padB = 18;
+  const plotW = c.width - padL - padR;
+  const plotH = c.height - padT - padB;
+  const xAt = (i) => padL + (i / Math.max(1, pts.length - 1)) * plotW;
+  const yAt = (v) => padT + (1 - (v - minV) / (maxV - minV)) * plotH;
+
+  // Subtle horizontal gridlines + Y labels
+  ctx.strokeStyle = light ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.07)";
+  ctx.fillStyle = light ? "#64748b" : "#94a3b8";
+  ctx.font = "10px monospace";
+  ctx.lineWidth = 1;
+  [0, 0.5, 1].forEach((frac) => {
+    const v = minV + frac * (maxV - minV);
+    const y = yAt(v);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(c.width - padR, y);
+    ctx.stroke();
+    ctx.fillText(v.toFixed(3), 6, y + 3);
+  });
+
+  // Train Loss (cyan)
+  const trainColor = light ? "#0284c7" : "#22d3ee";
+  ctx.strokeStyle = trainColor;
   ctx.lineWidth = 2;
   ctx.beginPath();
-  vals.forEach((v, i) => {
-    const x = 10 + (i / (vals.length - 1)) * (c.width - 20);
-    const y = c.height - 14 - ((v - minV) / (maxV - minV)) * (c.height - 28);
+  pts.forEach((p, i) => {
+    const x = xAt(i), y = yAt(p.loss);
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   });
   ctx.stroke();
-  ctx.fillStyle = light ? "#475569" : "#94a3b8";
-  ctx.font = "11px monospace";
-  ctx.fillText(`min: ${minV.toFixed(4)}  cur: ${vals[vals.length - 1].toFixed(4)}`, 12, 16);
+
+  // Validation Loss (green)
+  const valColor = light ? "#16a34a" : "#4ade80";
+  if (valPts.length >= 2) {
+    ctx.strokeStyle = valColor;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    valPts.forEach((p, idx) => {
+      const x = xAt(p.i), y = yAt(p.v);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  // Highlight Best Saved Epoch marker
+  const bestEp = m.best_epoch;
+  if (bestEp != null) {
+    const bi = pts.findIndex((p) => p.epoch === bestEp);
+    if (bi >= 0) {
+      const bv = pts[bi].val_loss ?? pts[bi].loss;
+      const bx = xAt(bi), by = yAt(bv);
+      ctx.fillStyle = light ? "#d97706" : "#fbbf24";
+      ctx.beginPath();
+      ctx.arc(bx, by, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Compact top legend
+  ctx.font = "11px sans-serif";
+  let lx = padL;
+  ctx.fillStyle = trainColor;
+  ctx.fillText("Train Loss", lx, 13);
+  lx += 74;
+  if (valPts.length >= 2) {
+    ctx.fillStyle = valColor;
+    ctx.fillText("Val Loss", lx, 13);
+    lx += 64;
+  }
+  if (bestEp != null) {
+    ctx.fillStyle = light ? "#d97706" : "#fbbf24";
+    ctx.fillText(`Best @ Ep ${bestEp}`, lx, 13);
+  }
+}
+
+function renderTrainJobSnapshot(j) {
+  $("#train-progress-box").classList.remove("hidden");
+  $("#train-job-stage").textContent = `${j.kind.toUpperCase()} · ${j.stage} (${j.status}) · ${j.elapsed_sec}s`;
+  const pct = Math.round((j.progress || 0) * 100);
+  $("#train-job-pct").textContent = `${pct}%`;
+  $("#train-job-bar").style.width = `${pct}%`;
+  $("#train-job-msg").textContent = j.message || "";
+  $("#train-logs").textContent = (j.logs || []).join("\n");
+  state.lastLossHistory = j.loss_history || [];
+  state.lastLossMetrics = j.metrics || null;
+  drawLossChart(state.lastLossHistory, state.lastLossMetrics);
+
+  const running = j.status === "running";
+  if ($("#btn-train-cancel")) $("#btn-train-cancel").classList.toggle("hidden", !running);
+  if ($("#btn-train-stop-early")) {
+    $("#btn-train-stop-early").classList.toggle("hidden", !(running && j.kind === "train"));
+  }
+}
+
+async function syncActiveTrainJob() {
+  try {
+    const data = await api("/api/train/status");
+    const j = data.job;
+    if (!j) return;
+    renderTrainJobSnapshot(j);
+    if (j.status === "running") {
+      startPollingTrainJob();
+    }
+  } catch (_) {}
 }
 
 function startPollingTrainJob() {
   $("#train-progress-box").classList.remove("hidden");
-  $("#btn-train-cancel").classList.remove("hidden");
+  if ($("#btn-train-cancel")) $("#btn-train-cancel").classList.remove("hidden");
+  if ($("#btn-train-stop-early")) {
+    $("#btn-train-stop-early").disabled = false;
+    $("#btn-train-stop-early").textContent = "Stop Early & Save Best";
+    $("#btn-train-stop-early").classList.remove("hidden");
+  }
   $("#train-complete-banner").classList.add("hidden");
   clearInterval(state.trainPollTimer);
   state.trainPollTimer = setInterval(async () => {
@@ -919,17 +1177,10 @@ function startPollingTrainJob() {
       const data = await api("/api/train/status");
       const j = data.job;
       if (!j) return;
-      $("#train-job-stage").textContent = `${j.kind.toUpperCase()} · ${j.stage} (${j.status}) · ${j.elapsed_sec}s`;
-      const pct = Math.round((j.progress || 0) * 100);
-      $("#train-job-pct").textContent = `${pct}%`;
-      $("#train-job-bar").style.width = `${pct}%`;
-      $("#train-job-msg").textContent = j.message || "";
-      $("#train-logs").textContent = (j.logs || []).join("\n");
-      drawLossChart(j.loss_history || []);
+      renderTrainJobSnapshot(j);
 
       if (j.status !== "running") {
         clearInterval(state.trainPollTimer);
-        $("#btn-train-cancel").classList.add("hidden");
         if (j.kind === "slice" || j.kind === "transcribe") await loadTrainClips();
         if (j.kind === "train" && j.status === "completed") {
           state.lastTrainedResult = j.result || null;
@@ -992,6 +1243,7 @@ $("#btn-save-cfg").addEventListener("click", async () => {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       device: $("#cfg-device").value,
+      train_device: $("#cfg-train-device")?.value || "same",
       whisper_model: $("#cfg-whisper").value,
       extra_model_dirs: dirs,
       use_onnx_inference: $("#cfg-onnx").checked,

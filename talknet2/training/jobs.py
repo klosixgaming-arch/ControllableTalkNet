@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 import traceback
@@ -22,6 +23,7 @@ class TrainingJobState:
     started_at: float = field(default_factory=time.time)
     finished_at: Optional[float] = None
     loss_history: list[dict[str, Any]] = field(default_factory=list)
+    metrics: Optional[dict[str, Any]] = None
     logs: list[str] = field(default_factory=list)
     result: Optional[dict[str, Any]] = None
     error: Optional[str] = None
@@ -32,13 +34,14 @@ class TrainingJobManager:
         self._lock = threading.RLock()
         self._jobs: dict[str, TrainingJobState] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._stop_early_events: dict[str, threading.Event] = {}
         self._active_job_id: Optional[str] = None
 
     def start_job(
         self,
         kind: str,
         project: str,
-        fn: Callable[[Callable[[dict], None], threading.Event], Any],
+        fn: Callable[..., Any],
     ) -> TrainingJobState:
         with self._lock:
             if self._active_job_id and self._jobs[self._active_job_id].status == "running":
@@ -47,8 +50,10 @@ class TrainingJobManager:
             jid = f"{kind}_{uuid.uuid4().hex[:8]}"
             state = TrainingJobState(job_id=jid, kind=kind, project=project)
             cancel_ev = threading.Event()
+            stop_early_ev = threading.Event()
             self._jobs[jid] = state
             self._cancel_events[jid] = cancel_ev
+            self._stop_early_events[jid] = stop_early_ev
             self._active_job_id = jid
 
         def progress_cb(ev: dict[str, Any]) -> None:
@@ -62,19 +67,52 @@ class TrainingJobManager:
                 if "progress" in ev:
                     state.progress = float(ev["progress"])
                 if "loss" in ev:
-                    state.loss_history.append(
-                        {
-                            "stage": state.stage,
-                            "epoch": ev.get("epoch", len(state.loss_history) + 1),
-                            "loss": float(ev["loss"]),
-                        }
-                    )
-                    if len(state.loss_history) > 500:
-                        state.loss_history = state.loss_history[-500:]
+                    entry = {
+                        "stage": state.stage,
+                        "epoch": ev.get("epoch", len(state.loss_history) + 1),
+                        "total_epochs": ev.get("total_epochs"),
+                        "loss": float(ev["loss"]),
+                        "val_loss": float(ev["val_loss"]) if ev.get("val_loss") is not None else None,
+                        "best_loss": float(ev["best_loss"]) if ev.get("best_loss") is not None else None,
+                        "best_epoch": ev.get("best_epoch"),
+                        "lr": float(ev["lr"]) if ev.get("lr") is not None else None,
+                        "patience": ev.get("patience"),
+                        "max_patience": ev.get("max_patience"),
+                    }
+                    state.loss_history.append(entry)
+                    if len(state.loss_history) > 2500:
+                        state.loss_history = state.loss_history[-2500:]
+                    state.metrics = {
+                        "epoch": entry["epoch"],
+                        "total_epochs": entry["total_epochs"],
+                        "loss": entry["loss"],
+                        "val_loss": entry["val_loss"],
+                        "best_loss": entry["best_loss"],
+                        "best_epoch": entry["best_epoch"],
+                        "lr": entry["lr"],
+                        "patience": entry["patience"],
+                        "max_patience": entry["max_patience"],
+                    }
+
+        def _invoke_fn() -> Any:
+            try:
+                sig = inspect.signature(fn)
+                params = sig.parameters.values()
+                takes_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+                n_pos = sum(
+                    1
+                    for p in params
+                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                )
+                if takes_varargs or n_pos >= 3:
+                    return fn(progress_cb, cancel_ev, stop_early_ev)
+            except (ValueError, TypeError):
+                pass
+            return fn(progress_cb, cancel_ev)
 
         def worker() -> None:
             try:
-                res = fn(progress_cb, cancel_ev)
+                res = _invoke_fn()
                 with self._lock:
                     state.status = "completed"
                     state.progress = 1.0
@@ -95,6 +133,17 @@ class TrainingJobManager:
         t = threading.Thread(target=worker, daemon=True, name=f"talknet2-{jid}")
         t.start()
         return state
+
+    def stop_early(self, job_id: Optional[str] = None) -> bool:
+        with self._lock:
+            target = job_id or self._active_job_id
+            if not target or target not in self._stop_early_events:
+                return False
+            st = self._jobs.get(target)
+            if st is None or st.status != "running":
+                return False
+            self._stop_early_events[target].set()
+            return True
 
     def cancel(self, job_id: Optional[str] = None) -> bool:
         with self._lock:
@@ -120,6 +169,7 @@ class TrainingJobManager:
                 "progress": st.progress,
                 "elapsed_sec": round((st.finished_at or time.time()) - st.started_at, 1),
                 "loss_history": st.loss_history,
+                "metrics": st.metrics,
                 "logs": st.logs[-60:],
                 "result": st.result,
                 "error": st.error,

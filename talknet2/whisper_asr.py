@@ -25,7 +25,7 @@ class TranscriptResult:
 class WhisperTranscriber:
     """Lazy-loaded HuggingFace transformers Whisper runner (zero CUDA-only CTranslate2 dependency)."""
 
-    def __init__(self, device: torch.device | str = "cpu", model_id: str = "openai/whisper-small"):
+    def __init__(self, device: torch.device | str = "cpu", model_id: str = "openai/whisper-large-v3-turbo"):
         self.device = torch.device(device)
         self.model_id = model_id
         self._pipe = None

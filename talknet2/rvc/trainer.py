@@ -32,12 +32,15 @@ PRETRAINED_HF_REPO = "lj1995/VoiceConversionWebUI"
 @dataclass
 class RVCTrainConfig:
     sample_rate: int = 48000  # 48000 (default studio) or 40000
-    epochs: int = 120
+    epochs: int = 250
     batch_size: int = 4
     learning_rate: float = 1e-4
     save_every_epochs: int = 30
     use_pretrained: bool = True
     build_index: bool = True
+    auto_stop: bool = True
+    patience: int = 60
+    min_epochs: int = 80
 
 
 def download_rvc_pretrained(sample_rate: int, cache_dir: Path) -> tuple[Path, Path]:
@@ -248,6 +251,7 @@ def train_rvc_v2(
     train_cfg: RVCTrainConfig = RVCTrainConfig(),
     progress_cb: Optional[Callable[[dict], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    stop_early_event: Optional[threading.Event] = None,
 ) -> tuple[Path, Optional[Path]]:
     """
     End-to-end RVC v2 training on native/48kHz audio clips (no transcripts required!).
@@ -343,10 +347,23 @@ def train_rvc_v2(
     net_d.train()
     out_pth = output_dir / f"{voice_name}_rvc.pth"
     global_step = 0
+    best_mel = float("inf")
+    best_epoch = 1
+    best_g_sd: Optional[dict[str, torch.Tensor]] = None
+    ema_mel: Optional[float] = None
+    warm_ep = min(5, max(1, train_cfg.epochs // 10))
+    min_ep = min(int(train_cfg.min_epochs), max(10, train_cfg.epochs // 2))
+    rvc_patience = max(10, int(train_cfg.patience))
 
     for epoch in range(1, train_cfg.epochs + 1):
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Training cancelled by user")
+        if stop_early_event and stop_early_event.is_set():
+            emit(
+                "rvc_train",
+                f"RVC Stop Early requested; restoring best checkpoint (epoch {best_epoch}, mel={best_mel:.2f}).",
+            )
+            break
 
         ep_g_loss, ep_d_loss, ep_mel_loss, n_batches = 0.0, 0.0, 0.0, 0
         for specs, wavs, phones, pitches, pitchfs, lengths in dl:
@@ -415,21 +432,49 @@ def train_rvc_v2(
         sched_g.step()
         sched_d.step()
 
+        avg_mel = ep_mel_loss / max(n_batches, 1)
+        ema_mel = avg_mel if ema_mel is None else (0.75 * ema_mel + 0.25 * avg_mel)
+        if n_batches > 0 and (epoch >= warm_ep or best_g_sd is None):
+            if ema_mel < best_mel - 0.02 or best_g_sd is None:
+                best_mel = ema_mel
+                best_epoch = epoch
+                best_g_sd = {k: v.detach().cpu().clone() for k, v in net_g.state_dict().items()}
+
+        no_improve = max(0, epoch - best_epoch) if epoch >= warm_ep else 0
+        cur_lr = float(opt_g.param_groups[0]["lr"])
+
         emit(
             "rvc_train",
-            f"RVC Epoch {epoch}/{train_cfg.epochs} | mel={ep_mel_loss / max(n_batches, 1):.2f} | G={ep_g_loss / max(n_batches, 1):.2f} | D={ep_d_loss / max(n_batches, 1):.2f}",
+            f"RVC Ep {epoch}/{train_cfg.epochs} | mel={avg_mel:.2f} (best={best_mel:.2f}@{best_epoch}) | G={ep_g_loss / max(n_batches, 1):.2f} | D={ep_d_loss / max(n_batches, 1):.2f}",
             epoch=epoch,
             total_epochs=train_cfg.epochs,
             progress=epoch / train_cfg.epochs,
-            loss=round(ep_mel_loss / max(n_batches, 1), 4),
+            loss=round(avg_mel, 4),
+            val_loss=round(ema_mel, 4),
+            best_loss=round(best_mel, 4),
+            best_epoch=best_epoch,
+            lr=cur_lr,
+            patience=no_improve,
+            max_patience=rvc_patience if (train_cfg.auto_stop and train_cfg.epochs >= 40) else None,
             loss_g=round(ep_g_loss / max(n_batches, 1), 4),
             loss_d=round(ep_d_loss / max(n_batches, 1), 4),
         )
 
-        if epoch % train_cfg.save_every_epochs == 0 or epoch == train_cfg.epochs:
+        if epoch % train_cfg.save_every_epochs == 0:
             export_rvc_inference_checkpoint(net_g, cfg, sr, out_pth)
 
-    del net_d, opt_g, opt_d
+        if train_cfg.auto_stop and train_cfg.epochs >= 40 and epoch >= min_ep and no_improve >= rvc_patience:
+            emit(
+                "rvc_train",
+                f"RVC converged! Best smoothed mel={best_mel:.2f} at epoch {best_epoch}. Exporting best weights.",
+            )
+            break
+
+    if best_g_sd is not None:
+        net_g.load_state_dict(best_g_sd)
+    export_rvc_inference_checkpoint(net_g, cfg, sr, out_pth)
+
+    del net_d, opt_g, opt_d, best_g_sd
     empty_cache(dev)
     emit("rvc_done", f"Saved RVC model to {out_pth.name}", progress=1.0)
     return out_pth, index_path

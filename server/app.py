@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from talknet2.audio.autotune import NOTE_NAMES, SCALES, AutotuneSettings, autotune_f0_contour
 from talknet2.audio.io import load_audio, save_audio_bytes
 from talknet2.config import ROOT_DIR, AppConfig
+from talknet2.device import empty_cache, get_system_info, select_device
 from talknet2.pipeline import ControllableTalkNet2, SynthesisRequest
 from talknet2.rvc.inference import RVCSettings
 from talknet2.training.dataset_prep import DatasetClip, DatasetProject
@@ -70,11 +71,22 @@ def index():
 # ---------------------------------------------------------------------------
 
 
-@app.get("/api/system")
-def api_system():
-    eng = get_engine()
+def _resolved_train_device(eng: ControllableTalkNet2, override: Optional[str] = None):
+    pref = (override or eng.config.train_device or "same").strip()
+    if not pref or pref == "same":
+        return eng.device
+    return select_device(pref)
+
+
+def _system_payload(eng: ControllableTalkNet2) -> dict[str, Any]:
+    sys_info = eng.system_info()
+    tdev = _resolved_train_device(eng)
+    t_info = sys_info if tdev == eng.device else get_system_info(tdev)
+    sys_info["resolved_train_device"] = str(tdev)
+    sys_info["resolved_train_name"] = t_info.get("active_name", str(tdev))
     return {
-        "system": eng.system_info(),
+        "system": sys_info,
+        "train_device_info": t_info,
         "config": asdict(eng.config),
         "scales": list(SCALES.keys()),
         "keys": ["auto", *NOTE_NAMES],
@@ -82,8 +94,14 @@ def api_system():
     }
 
 
+@app.get("/api/system")
+def api_system():
+    return _system_payload(get_engine())
+
+
 class ConfigUpdate(BaseModel):
     device: Optional[str] = None
+    train_device: Optional[str] = None
     extra_model_dirs: Optional[list[str]] = None
     default_pitch_extractor: Optional[str] = None
     use_onnx_inference: Optional[bool] = None
@@ -96,13 +114,18 @@ def api_update_config(body: ConfigUpdate):
     global _engine
     eng = get_engine()
     changed_device = body.device is not None and body.device != eng.config.device
+    changed_whisper = body.whisper_model is not None and body.whisper_model != eng.config.whisper_model
     for k, v in body.model_dump(exclude_none=True).items():
         setattr(eng.config, k, v)
     eng.config.save()
     if changed_device:
         _engine = ControllableTalkNet2(eng.config)
         eng = _engine
-    return {"status": "saved", "system": eng.system_info(), "config": asdict(eng.config)}
+    elif changed_whisper:
+        eng._whisper = None
+        empty_cache(eng.device)
+    payload = _system_payload(eng)
+    return {"status": "saved", **payload}
 
 
 # ---------------------------------------------------------------------------
@@ -558,24 +581,50 @@ class TranscribeDatasetPayload(BaseModel):
     language: str = "en"
     whisper_model: Optional[str] = None
     score_alignment: bool = True
+    train_device: Optional[str] = None
 
 
 @app.post("/api/train/projects/{name}/transcribe")
 def api_train_transcribe(name: str, body: TranscribeDatasetPayload):
     eng = get_engine()
     proj = _get_project(name)
+    tdev = _resolved_train_device(eng, body.train_device)
 
     def run(cb, _ev):
-        aligner = eng.get_aligner() if body.score_alignment else None
-        clips = proj.transcribe_and_score(
-            whisper=eng.get_whisper(),
-            parser=eng.parser,
-            aligner=aligner,
-            language=body.language,
-            whisper_model=body.whisper_model,
-            progress_cb=cb,
-        )
-        return {"clips": len(clips), "stats": _proj_stats(eng, proj)}
+        temp_whisper = None
+        temp_aligner = None
+        try:
+            if tdev == eng.device:
+                whisper = eng.get_whisper()
+                aligner = eng.get_aligner() if body.score_alignment else None
+            else:
+                from talknet2.models.aligner import load_aligner
+                from talknet2.whisper_asr import WhisperTranscriber
+
+                temp_whisper = WhisperTranscriber(
+                    device=tdev, model_id=body.whisper_model or eng.config.whisper_model
+                )
+                whisper = temp_whisper
+                aligner = (
+                    load_aligner(tdev, eng.config.cache_dir, extra_dirs=eng.models.config.all_model_dirs())
+                    if body.score_alignment
+                    else None
+                )
+                temp_aligner = aligner
+
+            clips = proj.transcribe_and_score(
+                whisper=whisper,
+                parser=eng.parser,
+                aligner=aligner,
+                language=body.language,
+                whisper_model=body.whisper_model,
+                progress_cb=cb,
+            )
+            return {"clips": len(clips), "stats": _proj_stats(eng, proj)}
+        finally:
+            if temp_whisper is not None or temp_aligner is not None:
+                del temp_whisper, temp_aligner
+                empty_cache(tdev)
 
     try:
         st = _jobs.start_job("transcribe", proj.slug, run)
@@ -656,6 +705,9 @@ class StartTrainPayload(BaseModel):
     rvc_sample_rate: int = 48000
     rvc_epochs: int = 0
     rvc_batch_size: int = 0  # 0 = hardware-auto
+    auto_stop: bool = True
+    early_stop_patience: int = 0
+    train_device: Optional[str] = None
 
 
 def _build_train_cfg(body: StartTrainPayload) -> TalkNetTrainConfig:
@@ -672,6 +724,9 @@ def _build_train_cfg(body: StartTrainPayload) -> TalkNetTrainConfig:
         rvc_sample_rate=body.rvc_sample_rate,
         rvc_epochs=body.rvc_epochs,
         rvc_batch_size=body.rvc_batch_size,
+        auto_stop=body.auto_stop,
+        early_stop_patience=body.early_stop_patience,
+        train_device=body.train_device,
     )
 
 
@@ -680,19 +735,21 @@ def api_train_start(name: str, body: StartTrainPayload):
     eng = get_engine()
     proj = _get_project(name)
     tcfg = _build_train_cfg(body)
+    tdev = _resolved_train_device(eng, body.train_device)
 
-    def run(cb, cancel_ev):
+    def run(cb, cancel_ev, stop_early_ev):
         res = train_voice_pipeline(
             project=proj,
             voice_name=body.voice_name,
             output_models_dir=Path(eng.config.models_dir),
             model_manager=eng.models,
             parser=eng.parser,
-            device=eng.device,
+            device=tdev,
             cache_dir=Path(eng.config.cache_dir),
             train_cfg=tcfg,
             progress_cb=cb,
             cancel_event=cancel_ev,
+            stop_early_event=stop_early_ev,
         )
         eng.invalidate_voice_cache(proj.slug)
         return res
@@ -709,21 +766,23 @@ def api_train_auto(name: str, body: StartTrainPayload):
     eng = get_engine()
     proj = _get_project(name)
     tcfg = _build_train_cfg(body)
+    tdev = _resolved_train_device(eng, body.train_device)
 
-    def run(cb, cancel_ev):
+    def run(cb, cancel_ev, stop_early_ev):
         res = auto_prepare_and_train(
             project=proj,
             voice_name=body.voice_name,
             output_models_dir=Path(eng.config.models_dir),
             model_manager=eng.models,
             parser=eng.parser,
-            device=eng.device,
+            device=tdev,
             cache_dir=Path(eng.config.cache_dir),
             train_cfg=tcfg,
             whisper_model=eng.config.whisper_model,
             whisper_getter=eng.get_whisper,
             progress_cb=cb,
             cancel_event=cancel_ev,
+            stop_early_event=stop_early_ev,
         )
         eng.invalidate_voice_cache(proj.slug)
         return res
@@ -738,6 +797,11 @@ def api_train_auto(name: str, body: StartTrainPayload):
 @app.get("/api/train/status")
 def api_train_status(job_id: Optional[str] = None):
     return {"job": _jobs.get(job_id)}
+
+
+@app.post("/api/train/stop-early")
+def api_train_stop_early(job_id: Optional[str] = None):
+    return {"stopping_early": _jobs.stop_early(job_id)}
 
 
 @app.post("/api/train/cancel")

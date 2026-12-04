@@ -155,12 +155,17 @@ def test_one_click_auto_train_48k_and_theme_ui(tmp_path: Path):
     server_module._engine = eng
     client = TestClient(server_module.app)
 
-    # Verify HTML & CSS expose System light/dark mode + 1-click Auto-Train + AY/EY fix toggle
+    # Verify HTML & CSS expose System light/dark mode + 1-click Auto-Train + Advanced Train + GPU pickers
     html = client.get("/").text
     assert "theme-select" in html and "ctn2_theme" in html
     assert "btn-train-auto" in html and "chk-fix-ay" in html and "48 kHz (Default)" in html
+    assert "topbar-gpu-select" in html and "train-device" in html and "cfg-train-device" in html
+    assert "btn-toggle-advanced" in html and "advanced-train-drawer" in html
+    assert "btn-train-stop-early" in html and "train-auto-stop" in html and "whisper-large-v3-turbo" in html
     css = client.get("/static/styles.css").text
     assert "prefers-color-scheme: light" in css and ':root[data-theme="light"]' in css
+    r_stop = client.post("/api/train/stop-early")
+    assert r_stop.status_code == 200 and r_stop.json()["stopping_early"] is False
 
     # Verify auto-clean endpoint responds cleanly
     res_init = eng.generate(
@@ -206,3 +211,58 @@ def test_one_click_auto_train_48k_and_theme_ui(tmp_path: Path):
     # Test auto-clean API route cleanly
     r_clean = client.post("/api/train/projects/AutoTrain48k/auto-clean")
     assert r_clean.status_code == 200 and "stats" in r_clean.json()
+
+
+def test_48k_11block_warmstart_config_and_multi_gpu_selection():
+    """Verify 11-block 48k config, pretrained key alignment, Whisper default, GPU enumeration, and job metrics."""
+    import threading
+    from talknet2.device import get_system_info, select_device
+    from talknet2.models.talknet import read_nemo_archive
+    from talknet2.training.jobs import TrainingJobManager
+    from talknet2.training.talknet_trainer import _default_spect_cfg, _prepare_spect_model
+
+    cfg_def = AppConfig()
+    assert cfg_def.whisper_model == "openai/whisper-large-v3-turbo"
+    assert cfg_def.train_device == "same"
+
+    spect_48 = _default_spect_cfg(is_singer=False, sample_rate=48000)
+    kernels = [b["kernel"][0] for b in spect_48["model"]["jasper"]]
+    assert kernels == [3, 5, 7, 9, 13, 15, 17, 21, 23, 25, 1]
+
+    pre_dir = Path(__file__).resolve().parent.parent / ".cache" / "assets" / "talknet_pretrained"
+    if (pre_dir / "talknet_spect.nemo").exists():
+        m48, _, loaded_exact, _ = _prepare_spect_model(pre_dir, 48000, 256, False)
+        assert loaded_exact is False
+        _, pre_sd = read_nemo_archive(pre_dir / "talknet_spect.nemo")
+        own_non_prep = {k for k in m48.state_dict() if not k.startswith("preprocessor.")}
+        matched = {k for k in own_non_prep if k in pre_sd and m48.state_dict()[k].shape == pre_sd[k].shape}
+        assert own_non_prep - matched == {"proj.weight", "proj.bias"}
+
+    sys_info = get_system_info()
+    for acc in sys_info["accelerators"]:
+        assert "device_id" in acc and "label" in acc
+    if torch.cuda.is_available() and torch.cuda.device_count() > 1:
+        best_idx = max(range(torch.cuda.device_count()), key=lambda i: torch.cuda.get_device_properties(i).total_memory)
+        assert select_device("auto") == torch.device(f"cuda:{best_idx}")
+        assert select_device("cuda:0") == torch.device("cuda:0")
+
+    jm = TrainingJobManager()
+    assert jm.stop_early() is False
+    gate = threading.Event()
+    saw_stop = threading.Event()
+
+    def fake_job(cb, _cancel_ev, stop_ev):
+        cb({"stage": "TalkNetSpect (48k)", "epoch": 1, "total_epochs": 10, "loss": 1.25, "val_loss": 1.4, "best_loss": 1.4, "best_epoch": 1, "lr": 3e-4, "patience": 0, "max_patience": 10})
+        gate.set()
+        stop_ev.wait(timeout=3.0)
+        if stop_ev.is_set():
+            saw_stop.set()
+        return {"ok": True}
+
+    st = jm.start_job("train", "TestMetrics", fake_job)
+    assert gate.wait(timeout=3.0)
+    assert jm.stop_early(st.job_id) is True
+    assert saw_stop.wait(timeout=3.0)
+    snap = jm.get(st.job_id)
+    assert snap is not None and snap["metrics"]["val_loss"] == 1.4 and snap["metrics"]["best_epoch"] == 1
+    assert snap["loss_history"][0]["val_loss"] == 1.4

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-import random
 import shutil
 import threading
 import zipfile
@@ -20,7 +19,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from talknet2.audio.io import load_audio, resample_audio
 from talknet2.audio.pitch import PitchExtractor
-from talknet2.device import empty_cache, get_system_info
+from talknet2.device import autocast_ctx, empty_cache, get_system_info, supports_bf16
 from talknet2.model_manager import SHARED_DRIVE_IDS, ModelManager
 from talknet2.models.aligner import QuartzNetAligner, load_aligner, rescale_durations
 from talknet2.models.talknet import (
@@ -41,24 +40,48 @@ from talknet2.training.dataset_prep import DatasetClip, DatasetProject
 @dataclass
 class TalkNetTrainConfig:
     mode: str = "talknet_and_rvc"  # talknet_and_rvc | singer_and_rvc | rvc_only | talknet_only | singer_only
-    preset: str = "standard"  # quick | standard | best
+    preset: str = "standard"  # quick | standard | best | custom
     talknet_sample_rate: int = 48000  # 48000 (Native BigVGAN-48k) | 22050 (Legacy HiFi-GAN)
-    durs_epochs: int = 15
-    pitch_epochs: int = 35
-    spect_epochs: int = 120
+    durs_epochs: int = 0
+    pitch_epochs: int = 0
+    spect_epochs: int = 0
     batch_size: int = 0  # 0 = auto-safe for Intel Arc XPU / NVIDIA / AMD / CPU
     learning_rate: float = 5e-4
-    min_learning_rate: float = 3e-6
+    min_learning_rate: float = 1e-5
     warmstart_voice_id: Optional[str] = None  # optional existing local voice to fine-tune from!
     rvc_sample_rate: int = 48000
-    rvc_epochs: int = 100
+    rvc_epochs: int = 0
     rvc_batch_size: int = 0  # 0 = auto-safe
+    auto_stop: bool = True
+    early_stop_patience: int = 0  # 0 = use preset convergence patience
+    train_device: Optional[str] = None
 
 
 PRESETS: dict[str, dict[str, int]] = {
-    "quick": {"durs_epochs": 10, "pitch_epochs": 20, "spect_epochs": 50, "rvc_epochs": 50},
-    "standard": {"durs_epochs": 20, "pitch_epochs": 45, "spect_epochs": 150, "rvc_epochs": 120},
-    "best": {"durs_epochs": 30, "pitch_epochs": 60, "spect_epochs": 250, "rvc_epochs": 220},
+    "quick": {
+        "durs_epochs": 40,
+        "pitch_epochs": 80,
+        "spect_epochs": 150,
+        "rvc_epochs": 100,
+        "patience": 25,
+        "rvc_patience": 35,
+    },
+    "standard": {
+        "durs_epochs": 80,
+        "pitch_epochs": 160,
+        "spect_epochs": 500,
+        "rvc_epochs": 250,
+        "patience": 60,
+        "rvc_patience": 60,
+    },
+    "best": {
+        "durs_epochs": 120,
+        "pitch_epochs": 250,
+        "spect_epochs": 1000,
+        "rvc_epochs": 500,
+        "patience": 100,
+        "rvc_patience": 100,
+    },
 }
 
 
@@ -177,6 +200,7 @@ def _default_spect_cfg(is_singer: bool = False, sample_rate: int = 22050) -> dic
                 {"filters": 256, "repeat": 5, "kernel": [7], "stride": [1], "dilation": [1], "dropout": 0.1, "residual": True, "separable": True, "se": True, "se_reduction_ratio": 8},
                 {"filters": 256, "repeat": 5, "kernel": [9], "stride": [1], "dilation": [1], "dropout": 0.1, "residual": True, "separable": True, "se": True, "se_reduction_ratio": 8},
                 {"filters": 256, "repeat": 5, "kernel": [13], "stride": [1], "dilation": [1], "dropout": 0.1, "residual": True, "separable": True, "se": True, "se_reduction_ratio": 8},
+                {"filters": 256, "repeat": 5, "kernel": [15], "stride": [1], "dilation": [1], "dropout": 0.1, "residual": True, "separable": True, "se": True, "se_reduction_ratio": 8},
                 {"filters": 256, "repeat": 5, "kernel": [17], "stride": [1], "dilation": [1], "dropout": 0.1, "residual": True, "separable": True, "se": True, "se_reduction_ratio": 8},
                 {"filters": 512, "repeat": 5, "kernel": [21], "stride": [1], "dilation": [1], "dropout": 0.1, "residual": True, "separable": True, "se": True, "se_reduction_ratio": 8},
                 {"filters": 512, "repeat": 5, "kernel": [23], "stride": [1], "dilation": [1], "dropout": 0.1, "residual": True, "separable": True, "se": True, "se_reduction_ratio": 8},
@@ -231,17 +255,23 @@ def _find_warmstart_dir(
 
 
 class _TalkNetDataset(Dataset):
-    def __init__(self, samples: list[dict[str, Any]], blank_id: int, pad_id: int):
+    def __init__(self, samples: list[dict[str, Any]], blank_id: int, pad_id: int, use_precomputed_mel: bool = False):
         self.samples = samples
         self.blank_id = blank_id
         self.pad_id = pad_id
+        self.use_precomputed_mel = use_precomputed_mel
 
     def __len__(self) -> int:
         return len(self.samples)
 
     def __getitem__(self, idx: int):
         s = self.samples[idx]
-        audio = torch.from_numpy(s["audio"]).float()
+        if self.use_precomputed_mel and "mel" in s:
+            feat = s["mel"]
+            feat_len = int(s["mel_len"])
+        else:
+            feat = torch.from_numpy(s["audio"]).float()
+            feat_len = len(feat)
         toks = torch.tensor(s["tokens"], dtype=torch.long)
         blanked = interleave(torch.full((len(toks) + 1,), self.blank_id, dtype=torch.long), toks)
         durs = torch.from_numpy(s["durs"]).long()
@@ -252,14 +282,17 @@ class _TalkNetDataset(Dataset):
             f0 = F.pad(f0, (0, tot - len(f0)))
         elif len(f0) > tot:
             f0 = f0[:tot]
-        return audio, len(audio), blanked, len(blanked), durs, f0
+        return feat, feat_len, blanked, len(blanked), durs, f0
 
 
-def _make_collate(pad_id: int):
+def _make_collate(pad_id: int, mel_pad_value: float = -11.512925, precomputed_mel: bool = False):
     def collate(batch):
-        audios, audio_lens, texts, text_lens, durs, f0s = zip(*batch)
-        audio_t = merge_tensors(list(audios), value=0.0, dtype=torch.float32)
-        audio_len_t = torch.tensor(audio_lens, dtype=torch.long)
+        feats, feat_lens, texts, text_lens, durs, f0s = zip(*batch)
+        if precomputed_mel:
+            feat_t = merge_tensors(list(feats), dim=-1, value=float(mel_pad_value), dtype=torch.float32)
+        else:
+            feat_t = merge_tensors(list(feats), value=0.0, dtype=torch.float32)
+        feat_len_t = torch.tensor(feat_lens, dtype=torch.long)
         text_t = merge_tensors(list(texts), value=pad_id, dtype=torch.long)
         text_len_t = torch.tensor(text_lens, dtype=torch.long)
         durs_t = merge_tensors(list(durs), value=0, dtype=torch.long)
@@ -267,7 +300,7 @@ def _make_collate(pad_id: int):
         max_f0 = f0_t.shape[-1]
         f0_lens = torch.tensor([len(x) for x in f0s], dtype=torch.long)
         f0_mask = torch.arange(max_f0).unsqueeze(0) < f0_lens.unsqueeze(1)
-        return audio_t, audio_len_t, text_t, text_len_t, durs_t, f0_t, f0_mask
+        return feat_t, feat_len_t, text_t, text_len_t, durs_t, f0_t, f0_mask
 
     return collate
 
@@ -284,6 +317,49 @@ def _find_nemo_file(folder: Optional[Path], *names: str) -> Optional[Path]:
     return None
 
 
+def _split_train_val(samples: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Hold out an evenly spaced validation slice (~12%, min 2, max 24) when dataset >= 8 clips."""
+    if len(samples) < 8:
+        return samples, []
+    n_val = max(2, min(24, int(round(len(samples) * 0.12))))
+    step = max(1, len(samples) // n_val)
+    val_indices = set(list(range(step // 2, len(samples), step))[:n_val])
+    train_s = [s for i, s in enumerate(samples) if i not in val_indices]
+    val_s = [s for i, s in enumerate(samples) if i in val_indices]
+    return train_s, val_s
+
+
+def _warmstart_spect_model(
+    spect_model: TalkNetSpect,
+    src_sd: dict[str, torch.Tensor],
+    want_singer: bool,
+) -> tuple[int, int]:
+    """Copy compatible pretrained encoder/embedding weights cleanly (handling 128 -> 130 Singer chroma input)."""
+    own = spect_model.state_dict()
+    compat: dict[str, torch.Tensor] = {}
+    partial_cnt = 0
+
+    for k, v in src_sd.items():
+        if k.startswith("preprocessor.") or k not in own:
+            continue
+        if own[k].shape == v.shape:
+            compat[k] = v
+        elif want_singer and k.startswith("model.encoder.0.") and len(own[k].shape) == len(v.shape):
+            diff_axes = [ax for ax, (a, b) in enumerate(zip(own[k].shape, v.shape)) if a != b]
+            if len(diff_axes) == 1 and own[k].shape[diff_axes[0]] == 130 and v.shape[diff_axes[0]] == 128:
+                t_new = torch.zeros_like(own[k])
+                ax = diff_axes[0]
+                if ax == 0:
+                    t_new[:128] = v
+                elif ax == 1:
+                    t_new[:, :128] = v
+                compat[k] = t_new
+                partial_cnt += 1
+
+    spect_model.load_state_dict(compat, strict=False)
+    return len(compat), partial_cnt
+
+
 def _run_train_loop(
     model: nn.Module,
     dl: DataLoader,
@@ -295,17 +371,81 @@ def _run_train_loop(
     stage_name: str,
     progress_cb: Optional[Callable[[dict], None]],
     cancel_event: Optional[threading.Event],
-) -> None:
-    model.to(device).train()
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-6)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=min_lr)
+    val_dl: Optional[DataLoader] = None,
+    param_groups: Optional[list[dict[str, Any]]] = None,
+    auto_stop: bool = True,
+    patience: int = 60,
+    min_epochs: int = 20,
+    eval_every: int = 5,
+    freeze_bn: bool = False,
+    stop_early_event: Optional[threading.Event] = None,
+    weight_decay: float = 1e-4,
+) -> bool:
+    """Train model with optional val split, plateau LR schedule, early stopping, and best-checkpoint restore."""
+    model.to(device)
+    if freeze_bn:
+        model.eval()
+    else:
+        model.train()
+        if len(dl.dataset) < 200:
+            for mod in model.modules():
+                if isinstance(mod, nn.BatchNorm1d):
+                    mod.momentum = 0.05
+
+    if param_groups is not None:
+        opt = torch.optim.AdamW(param_groups, lr=lr, weight_decay=weight_decay)
+    else:
+        params = [p for p in model.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+
+    has_val = val_dl is not None and len(val_dl.dataset) > 0
+    eval_stride = max(1, eval_every if epochs >= 40 else 1)
+    if has_val:
+        plat_patience = max(3, (patience // eval_stride) // 3)
+        sched: Any = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            opt, mode="min", factor=0.5, patience=plat_patience, min_lr=min_lr
+        )
+    else:
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=min_lr)
+
     cur_bs = int(dl.batch_size or 8)
     best_loss = float("inf")
+    best_epoch = 1
     best_sd: Optional[dict[str, torch.Tensor]] = None
+    stopped_early = False
+
+    def _eval_validation() -> float:
+        was_train = model.training
+        model.eval()
+        v_tot, v_n = 0.0, 0
+        with torch.no_grad():
+            for vbatch in val_dl:  # type: ignore[union-attr]
+                vloss = step_fn(model, vbatch)
+                if not (torch.isnan(vloss) or torch.isinf(vloss)):
+                    v_tot += float(vloss.item())
+                    v_n += 1
+        if was_train and not freeze_bn:
+            model.train()
+        return v_tot / max(v_n, 1)
 
     for epoch in range(1, epochs + 1):
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Training cancelled by user")
+        if stop_early_event and stop_early_event.is_set():
+            stopped_early = True
+            if progress_cb:
+                progress_cb(
+                    {
+                        "stage": stage_name,
+                        "message": f"{stage_name}: Stop Early requested; restoring best checkpoint (epoch {best_epoch}).",
+                    }
+                )
+            break
+
+        if freeze_bn:
+            model.eval()
+        else:
+            model.train()
 
         total_loss = 0.0
         n_b = 0
@@ -318,7 +458,7 @@ def _run_train_loop(
                 if torch.isnan(loss) or torch.isinf(loss):
                     continue
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
                 opt.step()
                 total_loss += float(loss.item())
                 n_b += 1
@@ -338,25 +478,61 @@ def _run_train_loop(
                         )
                     continue
                 raise
-        sched.step()
+
         avg_loss = total_loss / max(n_b, 1)
-        if epochs >= 5 and n_b > 0 and avg_loss < best_loss:
-            best_loss = avg_loss
-            best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        val_loss: Optional[float] = None
+        if has_val and (epoch == 1 or epoch % eval_stride == 0 or epoch == epochs):
+            val_loss = _eval_validation()
+            sched.step(val_loss)
+            if val_loss < best_loss - 1e-4 or best_sd is None:
+                best_loss = val_loss
+                best_epoch = epoch
+                best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        elif not has_val:
+            sched.step()
+            if epochs >= 5 and n_b > 0 and (avg_loss < best_loss - 1e-4 or best_sd is None):
+                best_loss = avg_loss
+                best_epoch = epoch
+                best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+        cur_lr = float(opt.param_groups[0]["lr"])
+        no_improve = max(0, epoch - best_epoch) if has_val else 0
+
         if progress_cb:
+            val_part = f" | val={val_loss:.4f}" if val_loss is not None else ""
+            best_part = f" | best={best_loss:.4f}@{best_epoch}" if best_sd is not None else ""
+            msg = f"{stage_name} Ep {epoch}/{epochs} | loss={avg_loss:.4f}{val_part}{best_part} | lr={cur_lr:.2e}"
             progress_cb(
                 {
                     "stage": stage_name,
-                    "message": f"{stage_name} Epoch {epoch}/{epochs} | loss={avg_loss:.4f} | lr={sched.get_last_lr()[0]:.2e}",
+                    "message": msg,
                     "epoch": epoch,
                     "total_epochs": epochs,
                     "progress": epoch / max(epochs, 1),
                     "loss": round(avg_loss, 5),
+                    "val_loss": round(val_loss, 5) if val_loss is not None else None,
+                    "best_loss": round(best_loss, 5) if best_sd is not None else None,
+                    "best_epoch": best_epoch if best_sd is not None else None,
+                    "lr": cur_lr,
+                    "patience": no_improve if has_val else None,
+                    "max_patience": patience if (has_val and auto_stop) else None,
                 }
             )
+
+        if auto_stop and has_val and epoch >= min_epochs and no_improve >= patience:
+            if progress_cb:
+                progress_cb(
+                    {
+                        "stage": stage_name,
+                        "message": f"{stage_name} converged! Best val={best_loss:.4f} at epoch {best_epoch}. Restoring best weights.",
+                    }
+                )
+            break
+
     if best_sd is not None:
         model.load_state_dict(best_sd)
     model.eval()
+    return stopped_early
 
 
 def _resolve_batch_sizes(
@@ -373,7 +549,8 @@ def _resolve_batch_sizes(
     if int(train_cfg.batch_size) <= 0:
         if backend == "cpu" or mem_gb < 8.0:
             bs = 4
-        elif is_shared or mem_gb < 16.0:
+        elif is_shared or mem_gb < 16.0 or n_clips < 120:
+            # Cap at 8 on small datasets so each epoch takes more optimizer steps
             bs = 8
         else:
             bs = 16
@@ -385,6 +562,8 @@ def _resolve_batch_sizes(
             rvc_bs = 2
         elif is_shared or mem_gb < 16.0:
             rvc_bs = 4
+        elif mem_gb >= 20.0:
+            rvc_bs = 8
         else:
             rvc_bs = 6
     else:
@@ -419,6 +598,50 @@ def _preflight_check(
             )
 
 
+def _prepare_spect_model(
+    warm_dir: Optional[Path],
+    target_talknet_sr: int,
+    want_mels: int,
+    want_singer: bool,
+) -> tuple[TalkNetSpect, dict[str, Any], bool, Optional[Path]]:
+    """Construct TalkNetSpect / TalkNetSinger and apply exact 11-block warm-start whenever possible."""
+    spect_pre = (
+        _find_nemo_file(warm_dir, "TalkNetSinger.nemo", "talknet_singer.nemo")
+        if want_singer
+        else _find_nemo_file(warm_dir, "talknet_spect.nemo", "TalkNetSpect.nemo")
+    )
+    any_spect_pre = spect_pre or _find_nemo_file(
+        warm_dir, "TalkNetSinger.nemo", "talknet_singer.nemo", "TalkNetSpect.nemo", "talknet_spect.nemo"
+    )
+
+    if spect_pre:
+        pre_cfg, pre_sd = read_nemo_archive(spect_pre)
+        pre_prep = pre_cfg.get("preprocessor") or {}
+        pre_sr = int(pre_prep.get("sample_rate", 22050))
+        pre_mels = int(pre_cfg.get("n_mels", pre_prep.get("features", 80)))
+        pre_is_singer = "singer" in str(pre_cfg.get("target", "")).lower() or "singer" in spect_pre.name.lower()
+        if pre_sr == target_talknet_sr and pre_mels == want_mels and pre_is_singer == want_singer:
+            spect_model = (TalkNetSinger if want_singer else TalkNetSpect)(pre_cfg)
+            spect_model.load_state_dict(pre_sd, strict=False)
+            return spect_model, pre_cfg, True, any_spect_pre
+
+    spect_cfg = _default_spect_cfg(is_singer=want_singer, sample_rate=target_talknet_sr)
+    fb_sd: Optional[dict[str, torch.Tensor]] = None
+    if any_spect_pre:
+        pre_cfg, fb_sd = read_nemo_archive(any_spect_pre)
+        if pre_cfg.get("model", {}).get("jasper"):
+            # Mirror exact pretrained Jasper block schedule so 100% of encoder layers align cleanly
+            model_cfg = copy.deepcopy(pre_cfg["model"])
+            model_cfg.pop("_target_", None)
+            model_cfg["feat_in"] = 130 if want_singer else 128
+            spect_cfg["model"] = model_cfg
+
+    spect_model = TalkNetSinger(spect_cfg) if want_singer else TalkNetSpect(spect_cfg)
+    if fb_sd is not None:
+        _warmstart_spect_model(spect_model, fb_sd, want_singer=want_singer)
+    return spect_model, spect_cfg, False, any_spect_pre
+
+
 def train_voice_pipeline(
     project: DatasetProject,
     voice_name: str,
@@ -430,6 +653,7 @@ def train_voice_pipeline(
     train_cfg: TalkNetTrainConfig,
     progress_cb: Optional[Callable[[dict], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    stop_early_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     """
     Unified easy training orchestrator:
@@ -442,17 +666,19 @@ def train_voice_pipeline(
     clips = [c for c in project.load_clips() if c.enabled]
     _preflight_check(clips, train_cfg, output_models_dir)
 
-    # Apply preset overrides if preset specified
-    if train_cfg.preset in PRESETS:
-        p = PRESETS[train_cfg.preset]
-        if train_cfg.durs_epochs <= 0:
-            train_cfg.durs_epochs = p["durs_epochs"]
-        if train_cfg.pitch_epochs <= 0:
-            train_cfg.pitch_epochs = p["pitch_epochs"]
-        if train_cfg.spect_epochs <= 0:
-            train_cfg.spect_epochs = p["spect_epochs"]
-        if train_cfg.rvc_epochs <= 0:
-            train_cfg.rvc_epochs = p["rvc_epochs"]
+    orig_spect_epochs = int(train_cfg.spect_epochs)
+    p_def = PRESETS.get(train_cfg.preset, PRESETS["standard"])
+    if train_cfg.durs_epochs <= 0:
+        train_cfg.durs_epochs = p_def["durs_epochs"]
+    if train_cfg.pitch_epochs <= 0:
+        train_cfg.pitch_epochs = p_def["pitch_epochs"]
+    if train_cfg.spect_epochs <= 0:
+        train_cfg.spect_epochs = p_def["spect_epochs"]
+    if train_cfg.rvc_epochs <= 0:
+        train_cfg.rvc_epochs = p_def["rvc_epochs"]
+
+    patience = int(train_cfg.early_stop_patience) if int(train_cfg.early_stop_patience) > 0 else p_def["patience"]
+    rvc_patience = int(train_cfg.early_stop_patience) if int(train_cfg.early_stop_patience) > 0 else p_def["rvc_patience"]
 
     resolved_bs, resolved_rvc_bs = _resolve_batch_sizes(train_cfg, len(clips), dev)
     train_cfg.batch_size = resolved_bs
@@ -465,7 +691,12 @@ def train_voice_pipeline(
     slug = project.slug
     out_voice_dir = output_models_dir / slug
     out_voice_dir.mkdir(parents=True, exist_ok=True)
-    result_info: dict[str, Any] = {"voice_id": slug, "voice_name": voice_name, "output_dir": str(out_voice_dir)}
+    result_info: dict[str, Any] = {
+        "voice_id": slug,
+        "voice_name": voice_name,
+        "output_dir": str(out_voice_dir),
+        "device": str(dev),
+    }
 
     want_talknet = train_cfg.mode in ("talknet_and_rvc", "singer_and_rvc", "talknet_only", "singer_only")
     want_singer = train_cfg.mode in ("singer_and_rvc", "singer_only")
@@ -473,6 +704,7 @@ def train_voice_pipeline(
     is_48k = int(train_cfg.talknet_sample_rate) >= 44100
     target_talknet_sr = 48000 if is_48k else 22050
     result_info["sample_rate"] = target_talknet_sr
+    use_bf16 = supports_bf16(dev)
 
     # ------------------------------------------------------------------
     # PART 1: TalkNet / TalkNetSinger training (Native 48 kHz BigVGAN or 22.05 kHz Legacy)
@@ -484,7 +716,7 @@ def train_voice_pipeline(
 
         emit(
             "talknet_prep",
-            f"Extracting GPU/XPU alignments & RMVPE pitch ({target_talknet_sr} Hz) for {len(valid_clips)} clips...",
+            f"Extracting alignments & RMVPE pitch on {dev} ({target_talknet_sr} Hz) for {len(valid_clips)} clips...",
         )
         aligner = load_aligner(dev, cache_dir, extra_dirs=model_manager.config.all_model_dirs())
         pe = PitchExtractor(dev, cache_dir, extra_dirs=model_manager.config.all_model_dirs())
@@ -549,17 +781,38 @@ def train_voice_pipeline(
             json.dumps({"FO_MEAN": f0_mean, "F0_STD": f0_std}, indent=2), encoding="utf-8"
         )
 
+        train_s, val_s = _split_train_val(samples)
+        if orig_spect_epochs <= 0 and train_cfg.preset in ("standard", "best") and len(train_s) < 80:
+            steps_per_ep = max(1, (len(train_s) + train_cfg.batch_size - 1) // train_cfg.batch_size)
+            target_steps = 4000 if train_cfg.preset == "standard" else 8000
+            cap_ep = 1000 if train_cfg.preset == "standard" else 1500
+            scaled_ep = (target_steps + steps_per_ep - 1) // steps_per_ep
+            train_cfg.spect_epochs = min(cap_ep, max(train_cfg.spect_epochs, scaled_ep))
+
         warm_dir = _find_warmstart_dir(model_manager, cache_dir, train_cfg.warmstart_voice_id)
         if warm_dir:
-            emit("talknet_init", f"Warm-starting TalkNet weights from {warm_dir.name}")
+            emit(
+                "talknet_init",
+                f"Warm-starting TalkNet weights from {warm_dir.name} ({len(train_s)} train / {len(val_s)} val clips)",
+            )
 
-        ds = _TalkNetDataset(samples, blank_id=parser.vocab.blank, pad_id=parser.vocab.pad)
+        collate_raw = _make_collate(parser.vocab.pad)
+        train_ds_raw = _TalkNetDataset(train_s, blank_id=parser.vocab.blank, pad_id=parser.vocab.pad)
         dl = DataLoader(
-            ds,
-            batch_size=min(train_cfg.batch_size, len(ds)),
+            train_ds_raw,
+            batch_size=min(train_cfg.batch_size, len(train_ds_raw)),
             shuffle=True,
-            collate_fn=_make_collate(parser.vocab.pad),
+            collate_fn=collate_raw,
         )
+        val_dl_raw: Optional[DataLoader] = None
+        if val_s:
+            val_ds_raw = _TalkNetDataset(val_s, blank_id=parser.vocab.blank, pad_id=parser.vocab.pad)
+            val_dl_raw = DataLoader(
+                val_ds_raw,
+                batch_size=min(max(train_cfg.batch_size, 8), len(val_ds_raw)),
+                shuffle=False,
+                collate_fn=collate_raw,
+            )
 
         # 1a) Train TalkNetDurs
         durs_pre = _find_nemo_file(warm_dir, "talknet_durs.nemo", "TalkNetDurs.nemo")
@@ -578,13 +831,22 @@ def train_voice_pipeline(
         def durs_step(m: TalkNetDurs, batch):
             _, _, text, text_len, durs, _, _ = batch
             text, text_len, durs = text.to(dev), text_len.to(dev), durs.to(dev)
-            pred = m(text, text_len)
-            return m.compute_loss(durs, text_len, pred)
+            with autocast_ctx(dev, enabled=use_bf16, dtype=torch.bfloat16):
+                pred = m(text, text_len)
+            return m.compute_loss(durs, text_len, pred.float())
 
-        _run_train_loop(
+        stopped = _run_train_loop(
             durs_model, dl, train_cfg.durs_epochs, train_cfg.learning_rate, train_cfg.min_learning_rate,
             dev, durs_step, "TalkNetDurs", progress_cb, cancel_event,
+            val_dl=val_dl_raw,
+            auto_stop=train_cfg.auto_stop,
+            patience=max(15, patience // 2),
+            min_epochs=min(15, train_cfg.durs_epochs // 3),
+            eval_every=2,
+            stop_early_event=stop_early_event,
         )
+        if stopped and stop_early_event:
+            stop_early_event.clear()
         save_talknet_nemo(durs_model, durs_cfg, out_voice_dir / "TalkNetDurs.nemo")
         del durs_model
         empty_cache(dev)
@@ -610,74 +872,136 @@ def train_voice_pipeline(
             text, text_len, durs, f0, f0_mask = (
                 text.to(dev), text_len.to(dev), durs.to(dev), f0.to(dev), f0_mask.to(dev)
             )
-            p_sil, p_body = m(text, text_len, durs)
-            return m.compute_loss(f0, f0_mask, p_sil, p_body)
+            with autocast_ctx(dev, enabled=use_bf16, dtype=torch.bfloat16):
+                p_sil, p_body = m(text, text_len, durs)
+            return m.compute_loss(f0, f0_mask, p_sil.float(), p_body.float())
 
-        _run_train_loop(
+        stopped = _run_train_loop(
             pitch_model, dl, train_cfg.pitch_epochs, train_cfg.learning_rate, train_cfg.min_learning_rate,
             dev, pitch_step, "TalkNetPitch", progress_cb, cancel_event,
+            val_dl=val_dl_raw,
+            auto_stop=train_cfg.auto_stop,
+            patience=max(20, patience // 2),
+            min_epochs=min(20, train_cfg.pitch_epochs // 3),
+            eval_every=3,
+            stop_early_event=stop_early_event,
         )
+        if stopped and stop_early_event:
+            stop_early_event.clear()
         save_talknet_nemo(pitch_model, pitch_cfg, out_voice_dir / "TalkNetPitch.nemo")
         del pitch_model
         empty_cache(dev)
 
         # 1c) Train TalkNetSpect or TalkNetSinger (256-mel 48 kHz BigVGAN OR 80-mel 22.05 kHz HiFi-GAN)
         want_mels = 256 if is_48k else 80
-        spect_pre = (
-            _find_nemo_file(warm_dir, "TalkNetSinger.nemo", "talknet_singer.nemo")
-            if want_singer
-            else _find_nemo_file(warm_dir, "talknet_spect.nemo", "TalkNetSpect.nemo")
-        )
-        any_spect_pre = spect_pre or _find_nemo_file(
-            warm_dir, "TalkNetSinger.nemo", "talknet_singer.nemo", "TalkNetSpect.nemo", "talknet_spect.nemo"
+        spect_model, spect_cfg, loaded_exact, any_spect_pre = _prepare_spect_model(
+            warm_dir=warm_dir,
+            target_talknet_sr=target_talknet_sr,
+            want_mels=want_mels,
+            want_singer=want_singer,
         )
 
-        loaded_exact = False
-        if spect_pre:
-            pre_cfg, pre_sd = read_nemo_archive(spect_pre)
-            pre_prep = pre_cfg.get("preprocessor") or {}
-            pre_sr = int(pre_prep.get("sample_rate", 22050))
-            pre_mels = int(pre_cfg.get("n_mels", pre_prep.get("features", 80)))
-            pre_is_singer = "singer" in str(pre_cfg.get("target", "")).lower() or "singer" in spect_pre.name.lower()
-            if pre_sr == target_talknet_sr and pre_mels == want_mels and pre_is_singer == want_singer:
-                spect_cfg = pre_cfg
-                spect_cls = TalkNetSinger if want_singer else TalkNetSpect
-                spect_model = spect_cls(spect_cfg)
-                spect_model.load_state_dict(pre_sd, strict=False)
-                loaded_exact = True
+        # Precompute target mel spectrograms once on GPU/XPU for clean, fast multi-hundred-epoch training
+        spect_model.to(dev).eval()
+        with torch.no_grad():
+            mel_sum = torch.zeros(want_mels, dtype=torch.float64, device=dev)
+            mel_frames_total = 0
+            train_ids = set(id(s) for s in train_s)
+            for s in samples:
+                wt = torch.from_numpy(s["audio"]).unsqueeze(0).to(dev)
+                wl = torch.tensor([len(s["audio"])], dtype=torch.long, device=dev)
+                tm, ml = spect_model.preprocessor(wt, wl)
+                ml_int = max(1, int(ml[0].item()))
+                s["mel"] = tm[0, :, :ml_int].detach().cpu()
+                s["mel_len"] = ml_int
+                if id(s) in train_ids:
+                    mel_sum += tm[0, :, :ml_int].double().sum(dim=-1)
+                    mel_frames_total += ml_int
+            if not loaded_exact and mel_frames_total > 0:
+                spect_model.proj.bias.data.copy_((mel_sum / float(mel_frames_total)).float())
 
-        if not loaded_exact:
-            spect_cfg = _default_spect_cfg(is_singer=want_singer, sample_rate=target_talknet_sr)
-            spect_model = TalkNetSinger(spect_cfg) if want_singer else TalkNetSpect(spect_cfg)
-            # Warm-start encoder & embedding weights cleanly from any existing checkpoint (22k->48k or Spect->Singer!)
-            if any_spect_pre:
-                _, fb_sd = read_nemo_archive(any_spect_pre)
-                own = spect_model.state_dict()
-                compat = {
-                    k: v
-                    for k, v in fb_sd.items()
-                    if k in own and not k.startswith("preprocessor.") and own[k].shape == v.shape
-                }
-                spect_model.load_state_dict(compat, strict=False)
+        pad_val = float((spect_cfg.get("preprocessor") or {}).get("pad_value", -11.512925))
+        collate_mel = _make_collate(parser.vocab.pad, mel_pad_value=pad_val, precomputed_mel=True)
+        train_ds_mel = _TalkNetDataset(train_s, blank_id=parser.vocab.blank, pad_id=parser.vocab.pad, use_precomputed_mel=True)
+        dl_mel = DataLoader(
+            train_ds_mel,
+            batch_size=min(train_cfg.batch_size, len(train_ds_mel)),
+            shuffle=True,
+            collate_fn=collate_mel,
+        )
+        val_dl_mel: Optional[DataLoader] = None
+        if val_s:
+            val_ds_mel = _TalkNetDataset(val_s, blank_id=parser.vocab.blank, pad_id=parser.vocab.pad, use_precomputed_mel=True)
+            val_dl_mel = DataLoader(
+                val_ds_mel,
+                batch_size=min(max(train_cfg.batch_size, 8), len(val_ds_mel)),
+                shuffle=False,
+                collate_fn=collate_mel,
+            )
 
         l1_w = 0.5 if is_48k else 0.0
 
         def spect_step(m: TalkNetSpect, batch):
-            audio, audio_len, text, text_len, durs, f0, _ = batch
-            audio, audio_len = audio.to(dev), audio_len.to(dev)
+            true_mel, mel_len, text, text_len, durs, f0, _ = batch
+            true_mel, mel_len = true_mel.to(dev), mel_len.to(dev)
             text, text_len, durs, f0 = text.to(dev), text_len.to(dev), durs.to(dev), f0.to(dev)
-            with torch.no_grad():
-                true_mel, mel_len = m.preprocessor(audio, audio_len)
-            pred_mel = m(text, text_len, durs, f0)
-            return m.compute_loss(true_mel, mel_len, pred_mel, l1_weight=l1_w)
+            with autocast_ctx(dev, enabled=use_bf16, dtype=torch.bfloat16):
+                pred_mel = m(text, text_len, durs, f0)
+            return m.compute_loss(true_mel, mel_len, pred_mel.float(), l1_weight=l1_w)
 
         stage_lbl = f"{'TalkNetSinger' if want_singer else 'TalkNetSpect'} ({'48k' if is_48k else '22k'})"
-        _run_train_loop(
-            spect_model, dl, train_cfg.spect_epochs, train_cfg.learning_rate, train_cfg.min_learning_rate,
-            dev, spect_step, stage_lbl, progress_cb, cancel_event,
+        finetune_epochs = int(train_cfg.spect_epochs)
+
+        # Stage 1 (Cross-rate / new 256-mel head): Warm up only proj.* while keeping pretrained encoder + BN stats frozen
+        if not loaded_exact and any_spect_pre is not None and train_cfg.spect_epochs >= 20:
+            warmup_epochs = min(25, max(10, train_cfg.spect_epochs // 8))
+            finetune_epochs = max(1, train_cfg.spect_epochs - warmup_epochs)
+            for name, param in spect_model.named_parameters():
+                param.requires_grad = name.startswith("proj.")
+            stopped = _run_train_loop(
+                spect_model, dl_mel, warmup_epochs, 4e-3, 1e-3,
+                dev, spect_step, f"{stage_lbl} Warmup", progress_cb, cancel_event,
+                val_dl=val_dl_mel,
+                auto_stop=False,
+                eval_every=max(1, warmup_epochs // 3),
+                freeze_bn=True,
+                stop_early_event=stop_early_event,
+            )
+            if stopped and stop_early_event:
+                stop_early_event.clear()
+
+        # Stage 2: Full fine-tune with differential LR (protect pretrained phoneme backbone, faster head adaptation)
+        for param in spect_model.parameters():
+            param.requires_grad = True
+        enc_params = [p for n, p in spect_model.named_parameters() if not n.startswith("proj.")]
+        head_params = [p for n, p in spect_model.named_parameters() if n.startswith("proj.")]
+        param_groups = (
+            [
+                {"params": enc_params, "lr": min(3e-4, float(train_cfg.learning_rate))},
+                {"params": head_params, "lr": 1e-3},
+            ]
+            if not loaded_exact
+            else None
         )
+
+        stopped = _run_train_loop(
+            spect_model, dl_mel, finetune_epochs, train_cfg.learning_rate, train_cfg.min_learning_rate,
+            dev, spect_step, stage_lbl, progress_cb, cancel_event,
+            val_dl=val_dl_mel,
+            param_groups=param_groups,
+            auto_stop=train_cfg.auto_stop,
+            patience=patience,
+            min_epochs=min(30, max(1, finetune_epochs // 4)),
+            eval_every=5,
+            stop_early_event=stop_early_event,
+        )
+        if stopped and stop_early_event:
+            stop_early_event.clear()
+
         out_name = "TalkNetSinger.nemo" if want_singer else "TalkNetSpect.nemo"
         save_talknet_nemo(spect_model, spect_cfg, out_voice_dir / out_name)
+        for s in samples:
+            s.pop("mel", None)
         del spect_model
         empty_cache(dev)
 
@@ -713,9 +1037,13 @@ def train_voice_pipeline(
                 sample_rate=train_cfg.rvc_sample_rate,
                 epochs=train_cfg.rvc_epochs,
                 batch_size=train_cfg.rvc_batch_size,
+                auto_stop=train_cfg.auto_stop,
+                patience=rvc_patience,
+                min_epochs=min(80, max(10, train_cfg.rvc_epochs // 3)),
             ),
             progress_cb=progress_cb,
             cancel_event=cancel_event,
+            stop_early_event=stop_early_event,
         )
         result_info["rvc_model"] = str(rvc_pth)
         result_info["rvc_index"] = str(rvc_idx) if rvc_idx else None
@@ -751,6 +1079,7 @@ def auto_prepare_and_train(
     whisper_getter: Optional[Callable[[], Any]] = None,
     progress_cb: Optional[Callable[[dict], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    stop_early_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     """
     Foolproof 1-Click Auto-Prepare & Train orchestrator:
@@ -771,12 +1100,25 @@ def auto_prepare_and_train(
         enabled = [c for c in clips if c.enabled]
         transcribed = [c for c in enabled if c.text.strip()]
         if not enabled or len(transcribed) < max(1, (len(enabled) + 1) // 2):
+            temp_whisper = None
             if whisper_getter is not None:
-                whisper = whisper_getter()
+                cand = whisper_getter()
+                if getattr(cand, "device", dev) == dev:
+                    whisper = cand
+                else:
+                    from talknet2.whisper_asr import WhisperTranscriber
+
+                    temp_whisper = WhisperTranscriber(
+                        device=dev, model_id=whisper_model or "openai/whisper-large-v3-turbo"
+                    )
+                    whisper = temp_whisper
             else:
                 from talknet2.whisper_asr import WhisperTranscriber
 
-                whisper = WhisperTranscriber(device=dev, model_id=whisper_model or "openai/whisper-small")
+                temp_whisper = WhisperTranscriber(
+                    device=dev, model_id=whisper_model or "openai/whisper-large-v3-turbo"
+                )
+                whisper = temp_whisper
             aligner = load_aligner(dev, cache_dir, extra_dirs=model_manager.config.all_model_dirs())
             try:
                 project.transcribe_and_score(
@@ -789,6 +1131,8 @@ def auto_prepare_and_train(
                 )
             finally:
                 del aligner
+                if temp_whisper is not None:
+                    del temp_whisper
                 empty_cache(dev)
             project.auto_clean_clips()
 
@@ -803,4 +1147,5 @@ def auto_prepare_and_train(
         train_cfg=train_cfg,
         progress_cb=progress_cb,
         cancel_event=cancel_event,
+        stop_early_event=stop_early_event,
     )

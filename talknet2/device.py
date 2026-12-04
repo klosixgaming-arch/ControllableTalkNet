@@ -144,16 +144,50 @@ def list_accelerators() -> list[AcceleratorInfo]:
     return found
 
 
+def _best_cuda_index() -> int:
+    best_i, best_mem = 0, -1
+    for i in range(torch.cuda.device_count()):
+        try:
+            mem = int(torch.cuda.get_device_properties(i).total_memory)
+        except Exception:
+            mem = 0
+        if mem > best_mem:
+            best_mem = mem
+            best_i = i
+    return best_i
+
+
+def _best_xpu_index() -> int:
+    best_i, best_mem = 0, -1
+    for i in range(torch.xpu.device_count()):
+        try:
+            mem = int(getattr(torch.xpu.get_device_properties(i), "total_memory", 0) or 0)
+        except Exception:
+            mem = 0
+        if mem > best_mem:
+            best_mem = mem
+            best_i = i
+    return best_i
+
+
 def select_device(preferred: str | None = None) -> torch.device:
     """Resolve the active torch.device cleanly across NVIDIA, Intel XPU, AMD ROCm, MPS, and CPU."""
     pref = (preferred or os.environ.get("TALKNET_DEVICE") or "auto").strip().lower()
 
-    if pref and pref != "auto":
-        base = pref.split(":")[0]
+    if pref and pref not in ("auto", "same"):
+        parts = pref.split(":", 1)
+        base = parts[0]
+        req_idx: int | None = None
+        if len(parts) == 2 and parts[1].isdigit():
+            req_idx = int(parts[1])
         if base == "cuda" and _has_cuda():
-            return torch.device(pref)
+            cnt = torch.cuda.device_count()
+            idx = req_idx if (req_idx is not None and 0 <= req_idx < cnt) else _best_cuda_index()
+            return torch.device(f"cuda:{idx}")
         if base == "xpu" and _has_xpu():
-            return torch.device(pref)
+            cnt = torch.xpu.device_count()
+            idx = req_idx if (req_idx is not None and 0 <= req_idx < cnt) else _best_xpu_index()
+            return torch.device(f"xpu:{idx}")
         if base == "mps" and _has_mps():
             return torch.device("mps")
         if base == "cpu":
@@ -161,9 +195,9 @@ def select_device(preferred: str | None = None) -> torch.device:
         # Fall through to auto if requested backend is unavailable
 
     if _has_cuda():
-        return torch.device("cuda:0")
+        return torch.device(f"cuda:{_best_cuda_index()}")
     if _has_xpu():
-        return torch.device("xpu:0")
+        return torch.device(f"xpu:{_best_xpu_index()}")
     if _has_mps():
         return torch.device("mps")
     return torch.device("cpu")
@@ -264,6 +298,24 @@ def get_onnx_providers() -> list[str]:
         return []
 
 
+def _format_accelerator_entry(a: AcceleratorInfo) -> dict[str, Any]:
+    device_id = f"{a.backend}:{a.index}" if a.backend in ("cuda", "xpu") else a.backend
+    if a.total_memory_gb:
+        mem_txt = f" ({a.total_memory_gb:.0f} GB{' shared' if a.is_integrated_shared else ''})"
+    else:
+        mem_txt = ""
+    return {
+        "device_id": device_id,
+        "label": f"{device_id} - {a.name}{mem_txt}",
+        "backend": a.backend,
+        "index": a.index,
+        "name": a.name,
+        "vendor": a.vendor,
+        "total_memory_gb": a.total_memory_gb,
+        "is_integrated_shared": a.is_integrated_shared,
+    }
+
+
 def get_system_info(active_device: torch.device | str | None = None) -> dict[str, Any]:
     """Return rich hardware/runtime diagnostics for the startup check and System UI tab."""
     dev = select_device() if active_device is None else torch.device(active_device)
@@ -306,16 +358,6 @@ def get_system_info(active_device: torch.device | str | None = None) -> dict[str
         "bf16_supported": supports_bf16(dev),
         "system_ram_gb": _total_system_ram_gb(),
         "onnx_providers": onnx_providers,
-        "accelerators": [
-            {
-                "backend": a.backend,
-                "index": a.index,
-                "name": a.name,
-                "vendor": a.vendor,
-                "total_memory_gb": a.total_memory_gb,
-                "is_integrated_shared": a.is_integrated_shared,
-            }
-            for a in accels
-        ],
+        "accelerators": [_format_accelerator_entry(a) for a in accels],
         "warnings": warnings,
     }

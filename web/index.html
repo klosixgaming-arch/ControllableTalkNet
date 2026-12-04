@@ -30,12 +30,14 @@
       <button class="tab" data-tab="models">Models &amp; System</button>
     </nav>
     <div class="topbar-right">
+      <select id="topbar-gpu-select" class="input input-sm gpu-select" title="Active App / Inference GPU">
+        <option value="auto">Detecting GPUs...</option>
+      </select>
       <select id="theme-select" class="input input-sm theme-select" title="Color Theme">
         <option value="system" selected>Theme: System</option>
         <option value="light">Theme: Light</option>
         <option value="dark">Theme: Dark</option>
       </select>
-      <div class="hw-pill" id="hw-pill" title="Active compute device">Detecting hardware...</div>
     </div>
   </header>
 
@@ -247,70 +249,22 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>Step 1. Voice Dataset &amp; Audio Upload</h2>
+            <h2>Train Voice (48 kHz Studio)</h2>
             <select id="train-existing-projects" class="input input-sm">
               <option value="">Load existing project...</option>
             </select>
           </div>
           <div class="field-row">
-            <input type="text" id="train-project-name" class="input grow" placeholder="Voice / Project name (e.g. MySinger)" />
+            <input type="text" id="train-project-name" class="input grow" placeholder="Voice / Project name (auto-filled when you drop audio)" />
           </div>
           <div class="dropzone mt-sm" id="train-dropzone">
             <input type="file" id="train-file-input" accept="audio/*" multiple hidden />
             <span>Drop voice recordings here (any format, any length) or <strong>click to select files</strong></span>
           </div>
-          <div id="train-stats-bar" class="stats-bar mt-sm">Upload raw audio to begin. Master clips stay at 48 kHz for Native 48 kHz TalkNet &amp; RVC.</div>
+          <div id="train-stats-bar" class="stats-bar mt-sm">Drop raw audio above, pick your preset, and click 1-Click Auto-Prepare &amp; Train.</div>
           <div id="train-warnings" class="warn-inline hidden"></div>
-          <div class="field-row wrap mt-md">
-            <button id="btn-train-auto" class="btn btn-auto-train btn-lg">1-Click Auto-Prepare &amp; Train (48 kHz)</button>
-            <span class="hint">Automatically slices 48 kHz clips, transcribes with Whisper, cleans bad clips, and trains using Step 4 settings!</span>
-          </div>
-        </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>Step 2. Auto-Slice &amp; Whisper Transcribe</h2>
-          </div>
-          <div class="field-row wrap">
-            <button id="btn-train-slice" class="btn btn-secondary">Auto-Slice Audio (VAD)</button>
-            <button id="btn-train-transcribe" class="btn btn-secondary">Auto-Transcribe (Whisper + Align Check)</button>
-            <span class="hint">Tip: If training <strong>RVC Only</strong>, you can skip transcription completely!</span>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>Step 3. Review Clips &amp; Fix Transcripts</h2>
-            <div class="btn-group">
-              <button id="btn-train-autoclean" class="btn btn-secondary btn-sm">Auto-Clean Bad Clips</button>
-              <button id="btn-train-reload-clips" class="btn btn-ghost btn-sm">Reload</button>
-              <button id="btn-train-save-clips" class="btn btn-primary btn-sm">Save Edits</button>
-            </div>
-          </div>
-          <div class="clips-table-wrap">
-            <table class="clips-table">
-              <thead>
-                <tr>
-                  <th>Use</th>
-                  <th>Clip</th>
-                  <th>Dur</th>
-                  <th>Transcript (editable)</th>
-                  <th>Align</th>
-                  <th>Flags / OOV</th>
-                </tr>
-              </thead>
-              <tbody id="train-clips-tbody">
-                <tr><td colspan="6" class="muted center">No sliced clips yet.</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>Step 4. Train Model (48 kHz Studio Default)</h2>
-          </div>
-          <div class="controls-grid">
+          <div class="controls-grid mt-md">
             <label>Training Mode
               <select id="train-mode" class="input">
                 <option value="talknet_and_rvc" selected>TalkNet + RVC v2 (Best All-Around Voice)</option>
@@ -320,58 +274,135 @@
                 <option value="singer_only">TalkNetSinger Only (.nemo)</option>
               </select>
             </label>
-            <label>Quality Preset
+            <label>Quality Preset (Auto-Converges &amp; Saves Best)
               <select id="train-preset" class="input">
-                <option value="quick">Quick (Fast test)</option>
-                <option value="standard" selected>Standard (Recommended)</option>
-                <option value="best">Best (Longer training)</option>
+                <option value="quick">Quick Test (Fast, 150 max ep)</option>
+                <option value="standard" selected>Standard - Auto-Converge (Up to 500 ep, Recommended)</option>
+                <option value="best">Best / Studio - Auto-Converge (Up to 1000 ep)</option>
               </select>
             </label>
-            <label>TalkNet Sample Rate
-              <select id="train-talknet-sr" class="input">
-                <option value="48000" selected>48 kHz Native (BigVGAN-48k, 256-mel, Studio)</option>
-                <option value="22050">22.05 kHz Legacy (HiFi-GAN, 80-mel, Classic .nemo)</option>
+            <label>Training GPU
+              <select id="train-device" class="input">
+                <option value="same">Same as App GPU</option>
               </select>
-            </label>
-            <label>Warm-Start TalkNet From
-              <select id="train-warmstart" class="input">
-                <option value="">Auto (Pretrained / First Local Voice)</option>
-              </select>
-            </label>
-            <label>RVC Sample Rate
-              <select id="train-rvc-sr" class="input">
-                <option value="48000" selected>48 kHz (Studio / Singing)</option>
-                <option value="40000">40 kHz (Standard RVC v2)</option>
-              </select>
-            </label>
-            <label title="0 picks a safe batch size automatically for Intel Arc shared memory, NVIDIA, AMD, or CPU.">
-              TalkNet Batch Size (0 = Auto)
-              <input type="number" id="train-batch" class="input" value="0" min="0" max="64" />
-            </label>
-            <label title="0 picks a safe RVC batch size automatically for your GPU/CPU memory.">
-              RVC Batch Size (0 = Auto)
-              <input type="number" id="train-rvc-batch" class="input" value="0" min="0" max="32" />
             </label>
           </div>
+
           <div class="field-row wrap mt-md">
-            <button id="btn-train-start" class="btn btn-primary btn-lg">Start Training (Using Clips Above)</button>
-            <button id="btn-train-cancel" class="btn btn-danger hidden">Cancel Job</button>
+            <button id="btn-train-auto" class="btn btn-auto-train btn-lg">1-Click Auto-Prepare &amp; Train (48 kHz)</button>
+            <button id="btn-toggle-advanced" class="btn btn-secondary btn-lg" type="button" aria-expanded="false">Advanced Train &#9662;</button>
+            <span class="hint">Auto-slices 48 kHz clips, transcribes with Whisper, cleans bad takes, and stops automatically at peak quality.</span>
           </div>
+        </div>
 
-          <div id="train-complete-banner" class="success-banner hidden">
-            <span id="train-complete-msg">Training complete! Your 48 kHz voice is ready.</span>
-            <button id="btn-test-trained" class="btn btn-primary btn-sm">Test Trained Voice Now</button>
+        <div id="train-complete-banner" class="success-banner hidden">
+          <span id="train-complete-msg">Training complete! Your 48 kHz voice is ready.</span>
+          <button id="btn-test-trained" class="btn btn-primary btn-sm">Test Trained Voice Now</button>
+        </div>
+
+        <div id="train-progress-box" class="card progress-box hidden">
+          <div class="progress-head">
+            <strong id="train-job-stage">Idle</strong>
+            <span id="train-job-pct">0%</span>
           </div>
+          <div class="progress-track"><div id="train-job-bar" class="progress-fill"></div></div>
+          <p class="hint" id="train-job-msg"></p>
+          <div class="field-row wrap mt-sm">
+            <button id="btn-train-stop-early" class="btn btn-warn btn-sm hidden" type="button" title="Finish current stage now and restore the best validation checkpoint.">Stop Early &amp; Save Best</button>
+            <button id="btn-train-cancel" class="btn btn-danger btn-sm hidden" type="button">Cancel Job</button>
+            <span id="loss-summary" class="loss-summary"></span>
+          </div>
+          <canvas id="loss-canvas" width="820" height="170" class="loss-canvas"></canvas>
+          <pre id="train-logs" class="log-box"></pre>
+        </div>
 
-          <div id="train-progress-box" class="progress-box mt-md hidden">
-            <div class="progress-head">
-              <strong id="train-job-stage">Idle</strong>
-              <span id="train-job-pct">0%</span>
+        <div id="advanced-train-drawer" class="advanced-drawer hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2>Step 2. Manual Auto-Slice &amp; Whisper Transcribe</h2>
             </div>
-            <div class="progress-track"><div id="train-job-bar" class="progress-fill"></div></div>
-            <p class="hint" id="train-job-msg"></p>
-            <canvas id="loss-canvas" width="760" height="140" class="loss-canvas"></canvas>
-            <pre id="train-logs" class="log-box"></pre>
+            <div class="field-row wrap">
+              <button id="btn-train-slice" class="btn btn-secondary">Auto-Slice Audio (VAD)</button>
+              <button id="btn-train-transcribe" class="btn btn-secondary">Auto-Transcribe (Whisper + Align Check)</button>
+              <span class="hint">Tip: If training <strong>RVC Only</strong>, you can skip transcription completely.</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Step 3. Review Clips &amp; Fix Transcripts</h2>
+              <div class="btn-group">
+                <button id="btn-train-autoclean" class="btn btn-secondary btn-sm">Auto-Clean Bad Clips</button>
+                <button id="btn-train-reload-clips" class="btn btn-ghost btn-sm">Reload</button>
+                <button id="btn-train-save-clips" class="btn btn-primary btn-sm">Save Edits</button>
+              </div>
+            </div>
+            <div class="clips-table-wrap">
+              <table class="clips-table">
+                <thead>
+                  <tr>
+                    <th>Use</th>
+                    <th>Clip</th>
+                    <th>Dur</th>
+                    <th>Transcript (editable)</th>
+                    <th>Align</th>
+                    <th>Flags / OOV</th>
+                  </tr>
+                </thead>
+                <tbody id="train-clips-tbody">
+                  <tr><td colspan="6" class="muted center">No sliced clips yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Step 4. Advanced Training Options</h2>
+            </div>
+            <div class="controls-grid">
+              <label>TalkNet Sample Rate
+                <select id="train-talknet-sr" class="input">
+                  <option value="48000" selected>48 kHz Native (BigVGAN-48k, 256-mel, Studio)</option>
+                  <option value="22050">22.05 kHz Legacy (HiFi-GAN, 80-mel, Classic .nemo)</option>
+                </select>
+              </label>
+              <label>RVC Sample Rate
+                <select id="train-rvc-sr" class="input">
+                  <option value="48000" selected>48 kHz (Studio / Singing)</option>
+                  <option value="40000">40 kHz (Standard RVC v2)</option>
+                </select>
+              </label>
+              <label>Warm-Start TalkNet From
+                <select id="train-warmstart" class="input">
+                  <option value="">Auto (Pretrained / First Local Voice)</option>
+                </select>
+              </label>
+              <label title="0 uses your Quality Preset ceiling automatically.">
+                Max TalkNet Spect Epochs (0 = Preset)
+                <input type="number" id="train-spect-epochs" class="input" value="0" min="0" max="2000" />
+              </label>
+              <label title="0 uses your Quality Preset ceiling automatically.">
+                Max RVC Epochs (0 = Preset)
+                <input type="number" id="train-rvc-epochs" class="input" value="0" min="0" max="2000" />
+              </label>
+              <label title="0 uses preset convergence patience automatically.">
+                Early-Stop Patience Epochs (0 = Auto)
+                <input type="number" id="train-patience" class="input" value="0" min="0" max="500" />
+              </label>
+              <label title="0 picks a safe batch size automatically for Intel Arc shared memory, NVIDIA, AMD, or CPU.">
+                TalkNet Batch Size (0 = Auto)
+                <input type="number" id="train-batch" class="input" value="0" min="0" max="64" />
+              </label>
+              <label title="0 picks a safe RVC batch size automatically for your GPU/CPU memory.">
+                RVC Batch Size (0 = Auto)
+                <input type="number" id="train-rvc-batch" class="input" value="0" min="0" max="32" />
+              </label>
+            </div>
+            <label class="check mt-sm"><input type="checkbox" id="train-auto-stop" checked /> Auto-Stop on Convergence &amp; Restore Best Checkpoint</label>
+            <div class="field-row wrap mt-md">
+              <button id="btn-train-start" class="btn btn-primary btn-lg">Start Training (Using Clips Above)</button>
+            </div>
           </div>
         </div>
       </div>
@@ -402,21 +433,24 @@
           </div>
           <pre id="sys-info-pre" class="log-box"></pre>
           <div class="controls-grid mt-md">
-            <label>Compute Device
+            <label>App / Inference GPU
               <select id="cfg-device" class="input">
-                <option value="auto">Auto (Best Available)</option>
-                <option value="xpu">Intel Arc XPU (Core Ultra / Arc)</option>
-                <option value="cuda">NVIDIA CUDA / AMD ROCm</option>
-                <option value="cpu">CPU Only</option>
+                <option value="auto">Auto (Highest VRAM GPU)</option>
+              </select>
+            </label>
+            <label>Training GPU
+              <select id="cfg-train-device" class="input">
+                <option value="same">Same as App GPU</option>
               </select>
             </label>
             <label>Whisper Model
               <select id="cfg-whisper" class="input">
-                <option value="openai/whisper-tiny">whisper-tiny (Fastest)</option>
-                <option value="openai/whisper-base">whisper-base</option>
-                <option value="openai/whisper-small">whisper-small (Balanced)</option>
+                <option value="openai/whisper-large-v3-turbo" selected>whisper-large-v3-turbo (Best - Default)</option>
+                <option value="openai/whisper-large-v3">whisper-large-v3 (Max Accuracy, Slower)</option>
                 <option value="openai/whisper-medium">whisper-medium</option>
-                <option value="openai/whisper-large-v3-turbo">whisper-large-v3-turbo (Best)</option>
+                <option value="openai/whisper-small">whisper-small (Balanced)</option>
+                <option value="openai/whisper-base">whisper-base</option>
+                <option value="openai/whisper-tiny">whisper-tiny (Fastest)</option>
               </select>
             </label>
           </div>
