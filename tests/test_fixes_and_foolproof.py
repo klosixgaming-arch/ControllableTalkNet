@@ -577,30 +577,18 @@ def test_hallucination_loop_detection_and_small_dataset_talknet_training_rules(t
     assert PRESETS["standard"]["spect_epochs"] == 300
 
 
-def test_direct_rvc_hifigan_options_and_nextgen_endpoints_and_ui(tmp_path: Path, monkeypatch):
+def test_direct_rvc_toggle_skips_talknet_and_saves_history(tmp_path: Path, monkeypatch):
     import json
     import soundfile as sf
     from fastapi.testclient import TestClient
     import server.app as sa
     from talknet2.config import AppConfig
-    from talknet2.engines.voice_prompts import build_or_get_project_prompt
     from talknet2.pipeline import ControllableTalkNet2
-    from talknet2.training.dataset_prep import DatasetClip, DatasetProject
-    from talknet2.training.talknet_trainer import TalkNetTrainConfig, _preflight_check
-
-    tcfg = TalkNetTrainConfig(mode="hifigan_only")
-    assert tcfg.finetune_hifigan is False
-    assert tcfg.hifigan_epochs == 40
-    sp = sa.StartTrainPayload(voice_name="demo", mode="hifigan_only", finetune_hifigan=True, hifigan_epochs=50)
-    assert sp.finetune_hifigan is True and sp.hifigan_epochs == 50
-
-    models_dir = tmp_path / "models"
-    _preflight_check([DatasetClip(id="c1", filename="c1.wav", duration_sec=2.0, text="hello", enabled=True)], tcfg, models_dir)
 
     cfg = AppConfig(
         device="cpu",
         train_device="cpu",
-        models_dir=str(models_dir),
+        models_dir=str(tmp_path / "models"),
         rvc_models_dir=str(tmp_path / "rvc"),
         cache_dir=str(tmp_path / "cache"),
         outputs_dir=str(tmp_path / "outputs"),
@@ -610,35 +598,14 @@ def test_direct_rvc_hifigan_options_and_nextgen_endpoints_and_ui(tmp_path: Path,
     )
     cfg.ensure_dirs()
 
-    # Create dummy voice folder + paired RVC checkpoint
-    vdir = models_dir / "demo_voice"
+    vdir = Path(cfg.models_dir) / "demo_voice"
     vdir.mkdir(parents=True, exist_ok=True)
     (vdir / "TalkNetSpect.nemo").write_bytes(b"nemo")
-    rvc_pth = vdir / "demo_voice_rvc.pth"
-    rvc_pth.write_bytes(b"pth")
+    (vdir / "demo_voice_rvc.pth").write_bytes(b"pth")
 
     ref_wav = Path(cfg.reference_dir) / "ember.wav"
     t_arr = np.linspace(0.0, 0.5, 24000, endpoint=False, dtype=np.float32)
     sf.write(str(ref_wav), 0.25 * np.sin(2.0 * np.pi * 220.0 * t_arr), 48000)
-
-    # Create a training project with normal 230 Hz clips + one 90 Hz wrong-speaker outlier + one hallucination clip
-    proj = DatasetProject(Path(cfg.training_dir), "demo_voice")
-    proj.wavs_48k.mkdir(parents=True, exist_ok=True)
-    t_clip = np.linspace(0.0, 2.5, 48000 * 2 + 24000, endpoint=False, dtype=np.float32)
-    sf.write(str(proj.wavs_48k / "c1.wav"), 0.2 * np.sin(2.0 * np.pi * 230.0 * t_clip), 48000)
-    sf.write(str(proj.wavs_48k / "c2.wav"), 0.2 * np.sin(2.0 * np.pi * 235.0 * t_clip), 48000)
-    sf.write(str(proj.wavs_48k / "c_outlier.wav"), 0.2 * np.sin(2.0 * np.pi * 90.0 * t_clip), 48000)
-    sf.write(str(proj.wavs_48k / "c_bad.wav"), 0.2 * np.sin(2.0 * np.pi * 230.0 * t_clip), 48000)
-    proj.save_clips(
-        [
-            DatasetClip(id="c1", filename="c1.wav", duration_sec=2.5, text="First clean line.", enabled=True, align_score=-0.2, flags=[]),
-            DatasetClip(id="c2", filename="c2.wav", duration_sec=2.5, text="Second clean line.", enabled=True, align_score=-0.2, flags=[]),
-            DatasetClip(id="c_outlier", filename="c_outlier.wav", duration_sec=2.5, text="Male narrator.", enabled=True, align_score=-0.2, flags=[]),
-            DatasetClip(id="c_bad", filename="c_bad.wav", duration_sec=2.5, text="Uh-huh-huh-huh-huh-huh-huh-huh-huh", enabled=True, align_score=-0.2, flags=["hallucination"]),
-        ]
-    )
-    prompt_p = build_or_get_project_prompt(Path(cfg.training_dir), "demo_voice", target_sec=4.0, force_rebuild=True)
-    assert prompt_p.exists() and prompt_p.stat().st_size > 16000
 
     eng = ControllableTalkNet2(cfg)
     monkeypatch.setattr(sa, "_engine", eng)
@@ -652,23 +619,8 @@ def test_direct_rvc_hifigan_options_and_nextgen_endpoints_and_ui(tmp_path: Path,
 
     client = TestClient(sa.app)
     html = client.get("/").text
-    for marker in (
-        "chk-direct-rvc",
-        "train-finetune-hifigan",
-        "train-hifigan-epochs",
-        "hifigan_only",
-        "tab-nextgen",
-        "ng-seedvc-style",
-        "btn-run-seedvc",
-        "btn-run-chatterbox",
-    ):
-        assert marker in html, f"Missing UI marker: {marker}"
-
-    st = client.get("/api/nextgen/status")
-    assert st.status_code == 200
-    st_j = st.json()
-    assert "seedvc" in st_j and "chatterbox" in st_j
-    assert any(p["id"] == "project:demo_voice" for p in st_j["voice_prompts"])
+    assert "chk-direct-rvc" in html
+    assert "tab-nextgen" not in html
 
     synth = client.post(
         "/api/synthesize",
@@ -687,27 +639,6 @@ def test_direct_rvc_hifigan_options_and_nextgen_endpoints_and_ui(tmp_path: Path,
     assert "Direct RVC" in sj["arpa"]
     meta_p = Path(cfg.outputs_dir) / f"{sj['id']}.json"
     assert json.loads(meta_p.read_text(encoding="utf-8"))["settings"]["direct_rvc"] is True
-
-    from talknet2.engines.voice_prompts import save_nextgen_history
-
-    ng_res = save_nextgen_history(
-        engine=eng,
-        audio=np.zeros(4800, dtype=np.float32),
-        sr=48000,
-        voice_name="demo_voice (Seed-VC)",
-        transcript="test line",
-        engine_tag="seed_vc_v2",
-        settings={"target_voice": "project:demo_voice"},
-        timings_ms={"seedvc_infer": 10.0},
-        use_novasr=False,
-        output_format="wav",
-        output_sample_rate=48000,
-        normalize=False,
-    )
-    assert ng_res["sample_rate"] == 48000
-    assert (Path(cfg.outputs_dir) / ng_res["filename"]).exists()
-    ng_meta = json.loads((Path(cfg.outputs_dir) / f"{ng_res['id']}.json").read_text(encoding="utf-8"))
-    assert ng_meta["sample_rate"] == 48000
 
 
 

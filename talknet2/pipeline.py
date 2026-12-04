@@ -140,8 +140,6 @@ class ControllableTalkNet2:
         self._srec: Optional[SpectrogramReconstructor] = None
         self._rvc_engine: Optional[RVCEngine] = None
         self._whisper: Optional[WhisperTranscriber] = None
-        self._seed_vc: Optional[Any] = None
-        self._chatterbox: Optional[Any] = None
 
         # LRU voice bundle cache + feature caches
         self._voice_cache: OrderedDict[str, LoadedVoiceBundle] = OrderedDict()
@@ -187,22 +185,6 @@ class ControllableTalkNet2:
             if self._whisper is None:
                 self._whisper = WhisperTranscriber(device=self.device, model_id=self.config.whisper_model)
             return self._whisper
-
-    def get_seed_vc_engine(self):
-        from talknet2.engines.seed_vc_engine import SeedVCEngine
-
-        with self._lock:
-            if self._seed_vc is None:
-                self._seed_vc = SeedVCEngine(device=self.device, cache_dir=self.config.cache_dir)
-            return self._seed_vc
-
-    def get_chatterbox_engine(self):
-        from talknet2.engines.chatterbox_engine import ChatterboxEngine
-
-        with self._lock:
-            if self._chatterbox is None:
-                self._chatterbox = ChatterboxEngine(device=self.device, cache_dir=self.config.cache_dir)
-            return self._chatterbox
 
     def _get_sr_vocoder(self) -> HiFiGANVocoder:
         with self._lock:
