@@ -330,17 +330,76 @@ class ControllableTalkNet2:
             "extractor": pitch_res.extractor,
             "detected_key": det_key,
             "detected_scale": det_scale,
+            "saved_transcript": self.get_reference_transcript(audio_path),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
+
+    def _ref_meta_path(self, audio_path: str | Path) -> Path:
+        ref_name = Path(audio_path).name
+        return Path(self.config.reference_dir) / ".meta" / f"{ref_name}.json"
+
+    def save_reference_transcript(
+        self, audio_path: str | Path, transcript: str, raw_text: Optional[str] = None
+    ) -> None:
+        clean = (transcript or "").strip()
+        if not clean or not str(audio_path).strip():
+            return
+        meta_p = self._ref_meta_path(audio_path)
+        meta_p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "filename": Path(audio_path).name,
+            "transcript": clean,
+            "raw_text": (raw_text or clean).strip(),
+            "updated_at": int(time.time()),
+        }
+        tmp_p = meta_p.with_suffix(".json.tmp")
+        tmp_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp_p.replace(meta_p)
+
+    def get_reference_transcript(self, audio_path: str | Path) -> str:
+        ref_name = Path(audio_path).name
+        if not ref_name:
+            return ""
+        meta_p = self._ref_meta_path(audio_path)
+        if meta_p.exists():
+            try:
+                data = json.loads(meta_p.read_text(encoding="utf-8"))
+                t = str(data.get("transcript", "")).strip()
+                if t:
+                    return t
+            except Exception:
+                pass
+
+        # Fallback: recover transcript from most recent output generated with this reference audio
+        for folder in (Path(self.config.outputs_dir), Path(self.config.archive_dir)):
+            if not folder.exists():
+                continue
+            try:
+                metas = sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:50]
+            except Exception:
+                continue
+            for mp in metas:
+                try:
+                    data = json.loads(mp.read_text(encoding="utf-8"))
+                    s_ref = str((data.get("settings") or {}).get("reference_audio_path") or "")
+                    tr = str(data.get("transcript") or "").strip()
+                    if s_ref and Path(s_ref).name == ref_name and tr:
+                        self.save_reference_transcript(audio_path, tr)
+                        return tr
+                except Exception:
+                    continue
+        return ""
 
     def transcribe_reference(self, audio_path: str | Path, language: str = "en") -> dict[str, Any]:
         t0 = time.perf_counter()
         audio, sr = load_audio(audio_path, target_sr=16000, mono=True)
         res = self.get_whisper().transcribe(audio, sr, language=language, return_timestamps=False)
+        transcript = res.normalized_text or res.raw_text
+        self.save_reference_transcript(audio_path, transcript, raw_text=res.raw_text)
         return {
             "raw_text": res.raw_text,
-            "transcript": res.normalized_text or res.raw_text,
-            "oov_words": self.parser.find_oov_words(res.normalized_text or res.raw_text),
+            "transcript": transcript,
+            "oov_words": self.parser.find_oov_words(transcript),
             "model_id": res.model_id,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
@@ -638,6 +697,9 @@ class ControllableTalkNet2:
                 },
             }
             (out_dir / f"{out_id}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        if save_history and not req.disable_reference and req.reference_audio_path and req.transcript.strip():
+            self.save_reference_transcript(req.reference_audio_path, req.transcript)
 
         return SynthesisResult(
             id=out_id,

@@ -425,3 +425,96 @@ def test_resume_rvc_pretrains_history_archive_and_deletes(tmp_path: Path, monkey
     assert ext_rvc_del.status_code == 403
     assert ext_pth.exists()
 
+
+def test_talknet_22k_default_ref_transcript_memory_and_rvc_smooth_label(tmp_path: Path, monkeypatch):
+    import json
+    import soundfile as sf
+    from fastapi.testclient import TestClient
+    import server.app as sa
+    from talknet2.config import AppConfig
+    from talknet2.pipeline import ControllableTalkNet2
+    from talknet2.training.talknet_trainer import TalkNetTrainConfig
+
+    # 1. Clean 22.05 kHz TalkNet default + 48 kHz RVC default
+    tcfg = TalkNetTrainConfig()
+    assert tcfg.talknet_sample_rate == 22050
+    assert tcfg.rvc_sample_rate == 48000
+    spayload = sa.StartTrainPayload(voice_name="demo")
+    assert spayload.talknet_sample_rate == 22050
+    assert spayload.rvc_sample_rate == 48000
+
+    # 2. Isolated engine & TestClient
+    cfg = AppConfig(
+        device="cpu",
+        train_device="cpu",
+        models_dir=str(tmp_path / "models"),
+        rvc_models_dir=str(tmp_path / "rvc"),
+        cache_dir=str(tmp_path / "cache"),
+        outputs_dir=str(tmp_path / "outputs"),
+        archive_dir=str(tmp_path / "outputs" / "archived_audio_clips"),
+        training_dir=str(tmp_path / "training_runs"),
+        reference_dir=str(tmp_path / "refs"),
+    )
+    cfg.ensure_dirs()
+    eng = ControllableTalkNet2(cfg)
+    monkeypatch.setattr(sa, "_engine", eng)
+    client = TestClient(sa.app)
+
+    html = client.get("/").text
+    assert '<option value="22050" selected>' in html
+    assert "48 kHz (Default)" in html
+
+    # 3. Reference transcript persistence + history backfill on an analyzed audio track
+    ref_wav = Path(cfg.reference_dir) / "sample_ref.wav"
+    sr = 22050
+    t = np.linspace(0.0, 0.8, int(sr * 0.8), endpoint=False, dtype=np.float32)
+    sf.write(str(ref_wav), 0.25 * np.sin(2.0 * np.pi * 220.0 * t), sr)
+
+    # Backfill case: no .meta yet, but outputs/*.json already has this reference track
+    hist_json = Path(cfg.outputs_dir) / "hist_backfill.json"
+    hist_json.write_text(
+        json.dumps(
+            {
+                "id": "hist_backfill",
+                "filename": "hist_backfill.wav",
+                "transcript": "Recovered previous transcript from history.",
+                "settings": {"reference_audio_path": str(ref_wav)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    listed = client.get("/api/references").json()["files"]
+    assert len(listed) == 1
+    assert listed[0]["transcript"] == "Recovered previous transcript from history."
+
+    # PUT /api/references/transcript persists updated manual edit and /api/references/analyze returns saved_transcript
+    put_resp = client.put(
+        "/api/references/transcript",
+        json={"path": str(ref_wav), "transcript": "Updated remembered reference line."},
+    )
+    assert put_resp.status_code == 200 and put_resp.json()["saved"] is True
+
+    # Stub pitch extraction cleanly so analyze endpoint stays lightweight in CPU unit test
+    class _StubPitch:
+        def extract_talknet_f0(self, audio, method="rmvpe", hop_length=256, sr=22050, target_frames=None):
+            from talknet2.audio.pitch import PitchResult
+
+            n = max(1, target_frames or (len(audio) // hop_length))
+            f0 = np.full(n, 220.0, dtype=np.float32)
+            return PitchResult(f0_voiced=f0, f0_raw=f0, confidence=np.ones(n, dtype=np.float32), extractor=method, frame_rate_hz=sr / hop_length)
+
+    monkeypatch.setattr(eng, "get_pitch_extractor", lambda: _StubPitch())
+    an_resp = client.post("/api/references/analyze", json={"path": str(ref_wav)})
+    assert an_resp.status_code == 200
+    assert an_resp.json()["saved_transcript"] == "Updated remembered reference line."
+
+    # 4. RVC trainer best-mel tracking & smooth label + paired RVC preservation guard
+    rvc_trainer_src = (Path(__file__).resolve().parent.parent / "talknet2" / "rvc" / "trainer.py").read_text(encoding="utf-8")
+    assert "ema_mel < best_mel - 1e-4 or best_g_sd is None:" in rvc_trainer_src
+    assert "smooth={ema_mel:.2f} (best={best_mel:.2f}@{best_epoch})" in rvc_trainer_src
+
+    tn_trainer_src = (Path(__file__).resolve().parent.parent / "talknet2" / "training" / "talknet_trainer.py").read_text(encoding="utf-8")
+    assert 'prev_meta.get("rvc_model")' in tn_trainer_src
+    assert 'out_voice_dir.glob("*.pth")' in tn_trainer_src
+
+

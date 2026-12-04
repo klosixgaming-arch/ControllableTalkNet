@@ -398,10 +398,10 @@
               <h2>Step 4. Advanced Training Options</h2>
             </div>
             <div class="controls-grid">
-              <label>TalkNet Sample Rate
+              <label title="22.05 kHz uses 100% of pretrained TalkNet weights and outputs crisp 48 kHz audio via NovaSR or 48 kHz RVC.">TalkNet Base Model
                 <select id="train-talknet-sr" class="input">
-                  <option value="48000" selected>48 kHz Native (BigVGAN-48k, 256-mel, Studio)</option>
-                  <option value="22050">22.05 kHz Legacy (HiFi-GAN, 80-mel, Classic .nemo)</option>
+                  <option value="22050" selected>22.05 kHz Clean Pretrained + 48 kHz NovaSR/RVC Output (Recommended)</option>
+                  <option value="48000">48 kHz Experimental Native BigVGAN (256-mel, needs 30+ min studio audio)</option>
                 </select>
               </label>
               <label>RVC Sample Rate

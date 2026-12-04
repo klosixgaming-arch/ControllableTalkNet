@@ -362,6 +362,10 @@ $("#btn-analyze-ref").addEventListener("click", async () => {
 
 async function selectAndAnalyzeRef(path, name) {
   state.refPath = path;
+  const cachedRef = state.references.find((x) => x.path === path);
+  if (cachedRef && cachedRef.transcript) {
+    $("#transcript").value = cachedRef.transcript;
+  }
   if (name) {
     const player = $("#ref-audio-player");
     player.src = `/api/references/file/${encodeURIComponent(name)}`;
@@ -384,7 +388,13 @@ async function selectAndAnalyzeRef(path, name) {
     state.previewF0 = [...res.f0_hz];
     state.pitchEditedByUser = false;
     $("#detected-key-pill").textContent = `Detected Key: ${res.detected_key} ${res.detected_scale}`;
-    $("#ref-status").textContent = `Analyzed ${res.duration_sec}s in ${res.elapsed_ms} ms (${res.extractor})`;
+    let restoredMsg = "";
+    if (res.saved_transcript) {
+      $("#transcript").value = res.saved_transcript;
+      if (cachedRef) cachedRef.transcript = res.saved_transcript;
+      restoredMsg = " | Loaded saved transcript";
+    }
+    $("#ref-status").textContent = `Analyzed ${res.duration_sec}s in ${res.elapsed_ms} ms (${res.extractor})${restoredMsg}`;
     updateAutotunePreview();
   } catch (err) {
     $("#ref-status").textContent = `Error: ${err.message}`;
@@ -433,6 +443,8 @@ $("#btn-whisper").addEventListener("click", async () => {
       body: JSON.stringify({ path: state.refPath }),
     });
     $("#transcript").value = res.transcript;
+    const refEntry = state.references.find((x) => x.path === state.refPath);
+    if (refEntry) refEntry.transcript = res.transcript;
     const oovMsg = res.oov_words.length ? ` | OOV: ${res.oov_words.join(", ")}` : "";
     $("#ref-status").textContent = `Whisper (${res.elapsed_ms} ms)${oovMsg}`;
   } catch (err) {
@@ -442,6 +454,22 @@ $("#btn-whisper").addEventListener("click", async () => {
     btn.textContent = "Whisper Transcribe";
   }
 });
+
+if ($("#transcript")) {
+  $("#transcript").addEventListener("change", async () => {
+    const tr = $("#transcript").value.trim();
+    if (!state.refPath || !tr) return;
+    const refEntry = state.references.find((x) => x.path === state.refPath);
+    if (refEntry) refEntry.transcript = tr;
+    try {
+      await api("/api/references/transcript", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: state.refPath, transcript: tr }),
+      });
+    } catch (_) {}
+  });
+}
 
 // ---------------- Interactive Piano-Roll Pitch Editor ----------------
 const pitchCanvas = $("#pitch-canvas");
@@ -1165,7 +1193,7 @@ function buildTrainRequestBody(name) {
     voice_name: name,
     mode: $("#train-mode").value,
     preset: $("#train-preset").value,
-    talknet_sample_rate: parseInt($("#train-talknet-sr").value || "48000", 10),
+    talknet_sample_rate: parseInt($("#train-talknet-sr").value || "22050", 10),
     warmstart_voice_id: $("#train-warmstart").value || null,
     spect_epochs: parseInt($("#train-spect-epochs")?.value || "0", 10),
     rvc_epochs: parseInt($("#train-rvc-epochs")?.value || "0", 10),
@@ -1188,7 +1216,7 @@ $("#btn-train-auto").addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(buildTrainRequestBody(name)),
     });
-    playTrainLaunchAnimation("TRAINING LAUNCHED", `Auto-preparing & training '${name}' at 48 kHz...`);
+    playTrainLaunchAnimation("TRAINING LAUNCHED", `Auto-preparing & training '${name}' (48 kHz output)...`);
     startPollingTrainJob();
   } catch (err) {
     alert(err.message);
@@ -1303,7 +1331,7 @@ function drawLossChart(history, metrics = null) {
       `Ep ${m.epoch ?? last.epoch}/${m.total_epochs ?? last.total_epochs ?? "?"}`,
       `Train: ${Number(last.loss).toFixed(4)}`,
     ];
-    if (latestVal != null) parts.push(`Val: ${Number(latestVal).toFixed(4)}`);
+    if (latestVal != null) parts.push(`${curStage === "rvc_train" ? "Smooth" : "Val"}: ${Number(latestVal).toFixed(4)}`);
     if (m.best_loss != null && m.best_epoch != null) parts.push(`Best: ${Number(m.best_loss).toFixed(4)}@${m.best_epoch}`);
     if (m.max_patience && m.patience != null) parts.push(`Wait: ${m.patience}/${m.max_patience}`);
     if (m.lr != null) parts.push(`LR: ${Number(m.lr).toExponential(1)}`);

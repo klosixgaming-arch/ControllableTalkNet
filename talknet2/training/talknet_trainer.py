@@ -42,7 +42,7 @@ from talknet2.training.dataset_prep import DatasetClip, DatasetProject
 class TalkNetTrainConfig:
     mode: str = "talknet_and_rvc"  # talknet_and_rvc | singer_and_rvc | rvc_only | talknet_only | singer_only
     preset: str = "standard"  # quick | standard | best | custom
-    talknet_sample_rate: int = 48000  # 48000 (Native BigVGAN-48k) | 22050 (Legacy HiFi-GAN)
+    talknet_sample_rate: int = 22050  # 22050 (Clean Pretrained + 48k NovaSR/RVC) | 48000 (Native BigVGAN-48k)
     durs_epochs: int = 0
     pitch_epochs: int = 0
     spect_epochs: int = 0
@@ -978,6 +978,11 @@ def train_voice_pipeline(
             param.requires_grad = True
         enc_params = [p for n, p in spect_model.named_parameters() if not n.startswith("proj.")]
         head_params = [p for n, p in spect_model.named_parameters() if n.startswith("proj.")]
+        spect_lr = (
+            min(2e-4, float(train_cfg.learning_rate))
+            if (loaded_exact and len(train_s) < 200)
+            else float(train_cfg.learning_rate)
+        )
         param_groups = (
             [
                 {"params": enc_params, "lr": min(3e-4, float(train_cfg.learning_rate))},
@@ -988,7 +993,7 @@ def train_voice_pipeline(
         )
 
         stopped = _run_train_loop(
-            spect_model, dl_mel, finetune_epochs, train_cfg.learning_rate, train_cfg.min_learning_rate,
+            spect_model, dl_mel, finetune_epochs, spect_lr, train_cfg.min_learning_rate,
             dev, spect_step, stage_lbl, progress_cb, cancel_event,
             val_dl=val_dl_mel,
             param_groups=param_groups,
@@ -1020,6 +1025,27 @@ def train_voice_pipeline(
                 shutil.copy2(hifi_src, out_voice_dir / "hifiganmodel")
 
     def _write_talknet_meta(rvc_p: Optional[Path] = None, rvc_i: Optional[Path] = None) -> None:
+        meta_path = out_voice_dir / "talknet2_meta.json"
+        if rvc_p is None:
+            if meta_path.exists():
+                try:
+                    prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    prev_p = prev_meta.get("rvc_model")
+                    if prev_p and Path(prev_p).exists():
+                        rvc_p = Path(prev_p)
+                        prev_i = prev_meta.get("rvc_index")
+                        if prev_i and Path(prev_i).exists():
+                            rvc_i = Path(prev_i)
+                except Exception:
+                    pass
+            if rvc_p is None:
+                pths = sorted(out_voice_dir.glob("*.pth"))
+                if pths:
+                    rvc_p = pths[0]
+                    idxs = sorted(out_voice_dir.glob("*.index"))
+                    if idxs:
+                        rvc_i = idxs[0]
+
         meta = {
             "name": voice_name.strip() or slug,
             "source": "trained",
@@ -1030,7 +1056,6 @@ def train_voice_pipeline(
             "rvc_index": str(rvc_i) if rvc_i else None,
             "notes": f"Trained with ControllableTalkNet 2.0 ({train_cfg.mode}, {train_cfg.preset}, {target_talknet_sr // 1000} kHz)",
         }
-        meta_path = out_voice_dir / "talknet2_meta.json"
         tmp_meta = meta_path.with_suffix(".json.tmp")
         with open(tmp_meta, "w", encoding="utf-8") as f:
             f.write(json.dumps(meta, indent=2))

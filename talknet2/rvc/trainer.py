@@ -668,7 +668,7 @@ def train_rvc_v2(
         avg_mel = ep_mel_loss / max(n_batches, 1)
         ema_mel = avg_mel if ema_mel is None else (0.75 * ema_mel + 0.25 * avg_mel)
         if n_batches > 0 and (epoch >= warm_ep or best_g_sd is None):
-            if ema_mel < best_mel - 0.02 or best_g_sd is None:
+            if ema_mel < best_mel - 1e-4 or best_g_sd is None:
                 best_mel = ema_mel
                 best_epoch = epoch
                 best_g_sd = {k: v.detach().cpu().clone() for k, v in net_g.state_dict().items()}
@@ -678,7 +678,7 @@ def train_rvc_v2(
 
         emit(
             "rvc_train",
-            f"RVC Ep {epoch}/{target_epochs} | mel={avg_mel:.2f} (best={best_mel:.2f}@{best_epoch}) | G={ep_g_loss / max(n_batches, 1):.2f} | D={ep_d_loss / max(n_batches, 1):.2f}",
+            f"RVC Ep {epoch}/{target_epochs} | mel={avg_mel:.2f} | smooth={ema_mel:.2f} (best={best_mel:.2f}@{best_epoch}) | G={ep_g_loss / max(n_batches, 1):.2f} | D={ep_d_loss / max(n_batches, 1):.2f}",
             epoch=epoch,
             total_epochs=target_epochs,
             progress=epoch / target_epochs,

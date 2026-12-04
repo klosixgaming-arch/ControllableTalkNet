@@ -252,8 +252,27 @@ def api_list_references():
     files = []
     for p in sorted(ref_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
         if p.is_file() and p.suffix.lower() in exts:
-            files.append({"name": p.name, "path": str(p), "size_kb": round(p.stat().st_size / 1024.0, 1)})
+            files.append(
+                {
+                    "name": p.name,
+                    "path": str(p),
+                    "size_kb": round(p.stat().st_size / 1024.0, 1),
+                    "transcript": eng.get_reference_transcript(p),
+                }
+            )
     return {"files": files}
+
+
+class SaveRefTranscriptRequest(BaseModel):
+    path: str
+    transcript: str
+
+
+@app.put("/api/references/transcript")
+def api_save_reference_transcript(body: SaveRefTranscriptRequest):
+    eng = get_engine()
+    eng.save_reference_transcript(body.path, body.transcript)
+    return {"saved": True, "transcript": body.transcript.strip()}
 
 
 @app.post("/api/references/upload")
@@ -783,7 +802,7 @@ class StartTrainPayload(BaseModel):
     voice_name: str
     mode: str = "talknet_and_rvc"  # talknet_and_rvc | singer_and_rvc | rvc_only | talknet_only | singer_only
     preset: str = "standard"  # quick | standard | best
-    talknet_sample_rate: int = 48000
+    talknet_sample_rate: int = 22050
     durs_epochs: int = 0
     pitch_epochs: int = 0
     spect_epochs: int = 0
