@@ -1043,13 +1043,14 @@ def train_voice_pipeline(
     # ------------------------------------------------------------------
     # PART 2: RVC v2 training on 48 kHz master clips (after TalkNet or standalone!)
     # ------------------------------------------------------------------
+    existing_talknet = (out_voice_dir / "TalkNetSpect.nemo").exists() or (out_voice_dir / "TalkNetSinger.nemo").exists()
     rvc_pth: Optional[Path] = None
     rvc_idx: Optional[Path] = None
     if want_rvc:
         from talknet2.rvc.trainer import RVCTrainConfig, train_rvc_v2
 
         wavs_48k = [project.wavs_48k / c.filename for c in clips if (project.wavs_48k / c.filename).exists()]
-        rvc_out_dir = out_voice_dir if want_talknet else Path(model_manager.config.rvc_models_dir)
+        rvc_out_dir = out_voice_dir if (want_talknet or existing_talknet) else Path(model_manager.config.rvc_models_dir)
         rvc_out_dir.mkdir(parents=True, exist_ok=True)
         rvc_pth, rvc_idx = train_rvc_v2(
             audio_paths=wavs_48k,
@@ -1074,6 +1075,28 @@ def train_voice_pipeline(
 
     if want_talknet:
         _write_talknet_meta(rvc_pth, rvc_idx)
+    elif existing_talknet and rvc_pth is not None:
+        meta_path = out_voice_dir / "talknet2_meta.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+        else:
+            meta = {}
+        meta.setdefault("name", voice_name.strip() or slug)
+        meta.setdefault("source", "trained")
+        meta.setdefault("is_singing", (out_voice_dir / "TalkNetSinger.nemo").exists())
+        meta.setdefault("sample_rate", target_talknet_sr)
+        meta.setdefault("vocoder_type", "bigvgan_48k" if int(meta.get("sample_rate", target_talknet_sr)) >= 44100 else "hifigan")
+        meta["rvc_model"] = str(rvc_pth)
+        meta["rvc_index"] = str(rvc_idx) if rvc_idx else None
+        tmp_meta = meta_path.with_suffix(".json.tmp")
+        with open(tmp_meta, "w", encoding="utf-8") as f:
+            f.write(json.dumps(meta, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        tmp_meta.replace(meta_path)
 
     emit("complete", f"Training complete! Voice '{voice_name}' is ready to use.", progress=1.0)
     return result_info
