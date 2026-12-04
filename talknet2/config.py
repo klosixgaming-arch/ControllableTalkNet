@@ -39,6 +39,7 @@ class AppConfig:
     rvc_models_dir: str = str(ROOT_DIR / "models" / "rvc")
     cache_dir: str = str(ROOT_DIR / ".cache")
     outputs_dir: str = str(ROOT_DIR / "outputs")
+    archive_dir: str = str(ROOT_DIR / "outputs" / "archived_audio_clips")
     training_dir: str = str(ROOT_DIR / "training_runs")
     reference_dir: str = str(ROOT_DIR / "reference_audio")
     horsewords_path: str = str(ROOT_DIR / "horsewords.clean")
@@ -55,6 +56,7 @@ class AppConfig:
             self.rvc_models_dir,
             self.cache_dir,
             self.outputs_dir,
+            self.archive_dir,
             self.training_dir,
             self.reference_dir,
         ):

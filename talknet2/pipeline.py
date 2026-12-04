@@ -655,15 +655,55 @@ class ControllableTalkNet2:
             frame_rate_hz=voice_fps,
         )
 
-    def list_history(self, limit: int = 40) -> list[dict[str, Any]]:
-        out_dir = Path(self.config.outputs_dir)
-        if not out_dir.exists():
+    def list_history(self, limit: int = 100, archived: bool = False) -> list[dict[str, Any]]:
+        target_dir = Path(self.config.archive_dir if archived else self.config.outputs_dir)
+        if not target_dir.exists():
             return []
-        metas = sorted(out_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        metas = sorted(target_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
         items: list[dict[str, Any]] = []
         for mp in metas[:limit]:
             try:
-                items.append(json.loads(mp.read_text(encoding="utf-8")))
+                data = json.loads(mp.read_text(encoding="utf-8"))
+                audio_p = target_dir / str(data.get("filename", ""))
+                data["archived"] = archived
+                data["size_kb"] = round(audio_p.stat().st_size / 1024.0, 1) if audio_p.exists() else None
+                data["audio_url"] = f"/api/outputs/archived/{data['filename']}" if archived else f"/api/outputs/{data.get('filename', '')}"
+                items.append(data)
             except Exception:
                 continue
         return items
+
+    def archive_history_item(self, item_id: str, restore: bool = False) -> dict[str, Any]:
+        import shutil
+
+        clean_id = Path(item_id).stem
+        src_dir = Path(self.config.archive_dir if restore else self.config.outputs_dir)
+        dst_dir = Path(self.config.outputs_dir if restore else self.config.archive_dir)
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        meta_p = src_dir / f"{clean_id}.json"
+        if not meta_p.exists():
+            raise FileNotFoundError(f"History item not found: {clean_id}")
+        data = json.loads(meta_p.read_text(encoding="utf-8"))
+        fname = Path(str(data.get("filename", ""))).name
+        audio_p = src_dir / fname if fname else None
+        if audio_p is not None and audio_p.exists():
+            shutil.move(str(audio_p), str(dst_dir / fname))
+        shutil.move(str(meta_p), str(dst_dir / f"{clean_id}.json"))
+        data["archived"] = not restore
+        return data
+
+    def delete_history_item(self, item_id: str, archived: bool = False) -> bool:
+        clean_id = Path(item_id).stem
+        target_dir = Path(self.config.archive_dir if archived else self.config.outputs_dir)
+        meta_p = target_dir / f"{clean_id}.json"
+        if not meta_p.exists():
+            return False
+        try:
+            data = json.loads(meta_p.read_text(encoding="utf-8"))
+            fname = Path(str(data.get("filename", ""))).name
+            if fname:
+                (target_dir / fname).unlink(missing_ok=True)
+        except Exception:
+            pass
+        meta_p.unlink(missing_ok=True)
+        return True

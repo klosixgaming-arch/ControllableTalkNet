@@ -25,6 +25,7 @@
     </div>
     <nav class="tabs" id="main-tabs">
       <button class="tab active" data-tab="synth">Synthesize</button>
+      <button class="tab" data-tab="history">History</button>
       <button class="tab" data-tab="train">Train Voice</button>
       <button class="tab" data-tab="batch">Batch Script</button>
       <button class="tab" data-tab="models">Models &amp; System</button>
@@ -46,76 +47,35 @@
   <main class="workspace">
     <!-- ==================== TAB 1: SYNTHESIZE ==================== -->
     <section id="tab-synth" class="tab-panel active">
-      <div class="synth-grid">
-        <div class="synth-main">
-          <!-- Voice & Reference Row -->
-          <div class="card-row">
-            <div class="card">
-              <div class="card-head">
-                <h2>1. Voice Character</h2>
-                <div class="badges" id="voice-badges"></div>
-              </div>
-              <div class="field-row">
-                <select id="voice-select" class="input grow"></select>
-                <button id="btn-refresh-voices" class="btn btn-ghost" title="Rescan models">Refresh</button>
-              </div>
-              <div class="inline-checks mt-sm">
-                <label class="check"><input type="checkbox" id="chk-dra" /> Disable reference audio (Text-Only / DRA)</label>
-                <label class="field-inline">Speed <input type="number" id="num-speed" value="1.0" min="0.5" max="2.0" step="0.05" class="input input-sm" /></label>
-              </div>
-              <p class="hint" id="voice-notes"></p>
-            </div>
-
-            <div class="card" id="ref-card">
-              <div class="card-head">
-                <h2>2. Reference Audio (Singing / Speech)</h2>
-                <div class="btn-group">
-                  <button id="btn-mic" class="btn btn-secondary">Record Mic</button>
-                  <button id="btn-whisper" class="btn btn-secondary">Whisper Transcribe</button>
-                </div>
-              </div>
-              <div class="dropzone" id="ref-dropzone">
-                <input type="file" id="ref-file-input" accept="audio/*" hidden />
-                <span>Drop audio here or <strong>click to upload</strong> (WAV / MP3 / FLAC / M4A)</span>
-              </div>
-              <div class="field-row mt-sm">
-                <select id="ref-select" class="input grow"></select>
-                <button id="btn-analyze-ref" class="btn btn-ghost">Re-Analyze</button>
-              </div>
-              <audio id="ref-audio-player" controls class="audio-player mt-sm hidden"></audio>
-              <div class="meta-line" id="ref-status">No reference audio selected.</div>
-            </div>
-          </div>
-
-          <!-- Piano Roll Pitch Editor + Autotune -->
-          <div class="card" id="pitch-card">
+      <div class="synth-main">
+        <!-- Row 1: Voice/Pitch/Autotune + Reference Audio -->
+        <div class="card-row">
+          <div class="card">
             <div class="card-head">
-              <h2>3. Singing Pitch Editor &amp; Autotune</h2>
-              <div class="btn-group">
-                <span class="pill" id="detected-key-pill">Key: --</span>
-                <button id="btn-pitch-preview" class="btn btn-secondary">Preview Pitch</button>
-                <button id="btn-pitch-smooth" class="btn btn-ghost" title="Smooth edited pitch curve">Smooth</button>
-                <button id="btn-pitch-reset" class="btn btn-ghost">Reset Edits</button>
-              </div>
+              <h2>1. Voice, Pitch &amp; Autotune</h2>
+              <div class="badges" id="voice-badges"></div>
             </div>
-
-            <div class="piano-roll-wrap">
-              <canvas id="pitch-canvas" width="960" height="220"></canvas>
-              <div class="canvas-legend">
-                <span><i class="dot dot-orig"></i> Original F0</span>
-                <span><i class="dot dot-tuned"></i> Active / Autotuned F0 (click &amp; drag to draw notes)</span>
-                <span id="pitch-cursor-note" class="muted">Hover canvas to inspect note</span>
-              </div>
+            <div class="field-row">
+              <select id="voice-select" class="input grow"></select>
+              <button id="btn-refresh-voices" class="btn btn-ghost btn-sm" title="Rescan models">Refresh</button>
             </div>
-            <audio id="pitch-preview-player" controls class="audio-player mt-sm hidden"></audio>
+            <div class="inline-checks mt-sm">
+              <label class="check"><input type="checkbox" id="chk-dra" /> Text-Only / No Reference (DRA)</label>
+              <label class="field-inline">Speed <input type="number" id="num-speed" value="1.0" min="0.5" max="2.0" step="0.05" class="input input-sm" /></label>
+            </div>
+            <p class="hint" id="voice-notes"></p>
 
-            <div class="controls-grid mt-md">
-              <label class="check strong"><input type="checkbox" id="chk-autotune" /> Enable Singing Autotune</label>
+            <hr class="divider mt-sm" />
+            <div class="compact-grid mt-sm">
+              <label class="slider-field">
+                <span class="slider-head"><span>Pitch Shift (semitones)</span><b id="lbl-shift">0</b></span>
+                <input type="range" id="rng-shift" min="-12" max="12" step="1" value="0" />
+              </label>
               <label>Mode
                 <select id="at-mode" class="input">
-                  <option value="pre" selected>Pre-Synthesis (Cleanest, 0 artifacts)</option>
-                  <option value="post">Post-Synthesis Pitch Track</option>
-                  <option value="both">Both (Pre + Post Lock)</option>
+                  <option value="pre" selected>Pre-Synth (0 artifacts)</option>
+                  <option value="post">Post-Synth Pitch Track</option>
+                  <option value="both">Both (Pre + Post)</option>
                 </select>
               </label>
               <label>Key
@@ -124,116 +84,189 @@
               <label>Scale
                 <select id="at-scale" class="input"></select>
               </label>
-              <label>Pitch Shift (<span id="lbl-shift">0</span> st)
-                <input type="range" id="rng-shift" min="-12" max="12" step="1" value="0" />
-              </label>
-              <label>Strength (<span id="lbl-at-strength">85</span>%)
-                <input type="range" id="rng-at-strength" min="0" max="100" step="5" value="85" />
-              </label>
-              <label>Retune Speed (<span id="lbl-at-speed">25</span> ms)
-                <input type="range" id="rng-at-speed" min="0" max="150" step="5" value="25" />
-              </label>
-              <label>Preserve Vibrato (<span id="lbl-at-vib">75</span>%)
-                <input type="range" id="rng-at-vib" min="0" max="100" step="5" value="75" />
-              </label>
+            </div>
+
+            <div class="field-row wrap mt-sm" style="justify-content: space-between;">
+              <label class="check strong"><input type="checkbox" id="chk-autotune" /> Enable Singing Autotune</label>
+              <div class="btn-group">
+                <span class="pill" id="detected-key-pill">Key: --</span>
+                <button id="btn-toggle-pianoroll" class="btn btn-secondary btn-sm" type="button" aria-expanded="false">Piano Roll &amp; Tune &#9662;</button>
+              </div>
+            </div>
+
+            <!-- Collapsible Piano Roll & Fine Autotune Drawer -->
+            <div id="piano-roll-drawer" class="hidden mt-sm">
+              <div class="field-row wrap" style="justify-content: space-between; margin-bottom: 6px;">
+                <span class="hint">Click &amp; drag notes directly to edit F0 contour.</span>
+                <div class="btn-group">
+                  <button id="btn-pitch-preview" class="btn btn-secondary btn-sm">Preview Pitch</button>
+                  <button id="btn-pitch-smooth" class="btn btn-ghost btn-sm" title="Smooth edited pitch curve">Smooth</button>
+                  <button id="btn-pitch-reset" class="btn btn-ghost btn-sm">Reset</button>
+                </div>
+              </div>
+              <div class="piano-roll-wrap">
+                <canvas id="pitch-canvas" width="960" height="190"></canvas>
+                <div class="canvas-legend">
+                  <span><i class="dot dot-orig"></i> Original F0</span>
+                  <span><i class="dot dot-tuned"></i> Active / Autotuned F0</span>
+                  <span id="pitch-cursor-note" class="muted">Hover to inspect note</span>
+                </div>
+              </div>
+              <audio id="pitch-preview-player" controls class="audio-player mt-sm hidden"></audio>
+              <div class="compact-grid mt-sm">
+                <label class="slider-field">
+                  <span class="slider-head"><span>Retune Strength</span><span><b id="lbl-at-strength">85</b>%</span></span>
+                  <input type="range" id="rng-at-strength" min="0" max="100" step="5" value="85" />
+                </label>
+                <label class="slider-field">
+                  <span class="slider-head"><span>Retune Speed</span><span><b id="lbl-at-speed">25</b> ms</span></span>
+                  <input type="range" id="rng-at-speed" min="0" max="150" step="5" value="25" />
+                </label>
+                <label class="slider-field">
+                  <span class="slider-head"><span>Preserve Vibrato</span><span><b id="lbl-at-vib">75</b>%</span></span>
+                  <input type="range" id="rng-at-vib" min="0" max="100" step="5" value="75" />
+                </label>
+              </div>
             </div>
           </div>
 
-          <!-- Transcript + Quality + RVC -->
-          <div class="card-row">
-            <div class="card grow-2">
-              <div class="card-head">
-                <h2>4. Transcript (Supports {ARPABET})</h2>
-                <span class="hint">Shortcut: <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to Generate</span>
-              </div>
-              <textarea id="transcript" rows="4" class="input textarea" placeholder="Type lyrics or dialogue here, or click Whisper Transcribe above..."></textarea>
-              <div class="arpa-box" id="arpa-box">ARPAbet preview appears here after synthesis.</div>
-
-              <div class="gen-bar mt-md">
-                <select id="out-format" class="input input-sm">
-                  <option value="wav">WAV</option>
-                  <option value="flac">FLAC</option>
-                  <option value="mp3">MP3</option>
-                </select>
-                <select id="out-sr" class="input input-sm">
-                  <option value="48000" selected>48 kHz (Default)</option>
-                  <option value="">Native Model SR</option>
-                  <option value="44100">44.1 kHz</option>
-                  <option value="32000">32 kHz</option>
-                  <option value="22050">22.05 kHz</option>
-                </select>
-                <button id="btn-generate" class="btn btn-primary btn-lg grow">Generate Voice</button>
-              </div>
-
-              <div id="output-box" class="output-box hidden mt-md">
-                <div class="output-head">
-                  <strong>Output</strong>
-                  <div class="timings" id="output-timings"></div>
-                  <a id="btn-download" class="btn btn-ghost btn-sm" download>Download</a>
-                </div>
-                <audio id="output-audio" controls class="audio-player mt-sm"></audio>
+          <!-- Reference Audio: 1) Upload -> 2) Whisper Transcribe -> 3) Record Mic -->
+          <div class="card" id="ref-card">
+            <div class="card-head">
+              <h2>2. Reference Audio</h2>
+              <div class="btn-group">
+                <button id="btn-upload-ref" class="btn btn-primary btn-sm" type="button">Upload</button>
+                <button id="btn-whisper" class="btn btn-secondary btn-sm" type="button">Whisper Transcribe</button>
+                <button id="btn-mic" class="btn btn-ghost btn-sm" type="button">Record Mic</button>
               </div>
             </div>
+            <div class="dropzone" id="ref-dropzone">
+              <input type="file" id="ref-file-input" accept="audio/*" hidden />
+              <span>Drop audio here or <strong>click Upload above</strong> (WAV / MP3 / FLAC / M4A)</span>
+            </div>
+            <div class="field-row mt-sm">
+              <select id="ref-select" class="input grow"></select>
+              <button id="btn-analyze-ref" class="btn btn-ghost btn-sm">Re-Analyze</button>
+            </div>
+            <audio id="ref-audio-player" controls class="audio-player mt-sm hidden"></audio>
+            <div class="meta-line" id="ref-status">No reference audio selected.</div>
+          </div>
+        </div>
 
-            <div class="card">
-              <div class="card-head">
-                <h2>Quality &amp; RVC v2</h2>
+        <!-- Row 2: Transcript + Quality & RVC -->
+        <div class="card-row">
+          <div class="card">
+            <div class="card-head">
+              <h2>3. Transcript &amp; Generate ({ARPABET})</h2>
+              <span class="hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd></span>
+            </div>
+            <textarea id="transcript" rows="3" class="input textarea" placeholder="Type lyrics or dialogue, or click Whisper Transcribe..."></textarea>
+            <div class="arpa-box" id="arpa-box">ARPAbet preview appears here after synthesis.</div>
+
+            <div class="gen-bar mt-sm">
+              <select id="out-format" class="input input-sm">
+                <option value="wav">WAV</option>
+                <option value="flac">FLAC</option>
+                <option value="mp3">MP3</option>
+              </select>
+              <select id="out-sr" class="input input-sm">
+                <option value="48000" selected>48 kHz (Default)</option>
+                <option value="">Native Model SR</option>
+                <option value="44100">44.1 kHz</option>
+                <option value="32000">32 kHz</option>
+                <option value="22050">22.05 kHz</option>
+              </select>
+              <button id="btn-generate" class="btn btn-primary btn-lg grow">Generate Voice</button>
+            </div>
+
+            <div id="output-box" class="output-box hidden mt-sm">
+              <div class="output-head">
+                <strong>Output</strong>
+                <div class="timings" id="output-timings"></div>
+                <a id="btn-download" class="btn btn-ghost btn-sm" download>Download</a>
               </div>
-              <div class="stack">
-                <label>Pitch Extractor
-                  <select id="pitch-extractor" class="input">
-                    <option value="rmvpe" selected>RMVPE (Fast, Best for Singing)</option>
-                    <option value="fcpe">FCPE (Ultra-Fast, Great for CPU)</option>
-                    <option value="torchcrepe">torchcrepe (GPU Weighted)</option>
-                    <option value="legacy">torchcrepe Viterbi (Legacy Parity)</option>
-                  </select>
-                </label>
-                <label class="check"><input type="checkbox" id="chk-srec" /> Reduce metallic noise (GPU/XPU VQGAN srec)</label>
-                <label>Super-Resolution (22.05 kHz Voices)
-                  <select id="superres-mode" class="input">
-                    <option value="novasr" selected>48 kHz NovaSR (Fastest 48k Upscale)</option>
-                    <option value="hifisr">32 kHz HiFi-SR (Classic Legacy)</option>
-                    <option value="off">Off (Raw 22.05 kHz)</option>
-                  </select>
-                </label>
-                <div class="hint" id="superres-note">Applies to 22.05 kHz voices when RVC is off.</div>
-                <label class="check" title="Fixes classic TalkNet bug where held AY/EY syllables collapse into an 'ee' sound.">
-                  <input type="checkbox" id="chk-fix-ay" checked /> Fix AY/EY -&gt; "ee" diphthong glitch
-                </label>
-                <label class="check"><input type="checkbox" id="chk-norm" checked /> Loudness Normalize</label>
+              <audio id="output-audio" controls class="audio-player mt-sm"></audio>
+            </div>
+          </div>
 
-                <hr class="divider" />
-                <label class="check strong accent-text"><input type="checkbox" id="chk-rvc" /> Enable RVC v2 Enhancement (40/48 kHz)</label>
+          <div class="card">
+            <div class="card-head">
+              <h2>4. RVC v2 &amp; Quality</h2>
+            </div>
+            <div class="stack">
+              <label class="check strong accent-text"><input type="checkbox" id="chk-rvc" /> Enable RVC v2 Enhancement (40/48 kHz)</label>
+              <div class="compact-grid">
                 <label>RVC Model (.pth)
                   <select id="rvc-select" class="input">
                     <option value="">(Use Voice's Paired RVC Model)</option>
                   </select>
                 </label>
-                <label class="check" title="Feeds TalkNet/autotuned melody F0 directly into RVC NSF vocoder for zero-drift singing pitch!">
-                  <input type="checkbox" id="chk-rvc-f0lock" checked /> Direct F0 Lock (Best for Singing!)
-                </label>
-                <label>Index Rate (<span id="lbl-rvc-idx">0.45</span>)
+                <label class="slider-field">
+                  <span class="slider-head"><span>Index Rate</span><b id="lbl-rvc-idx">0.45</b></span>
                   <input type="range" id="rng-rvc-idx" min="0" max="1" step="0.05" value="0.45" />
                 </label>
-                <label>Protect Consonants (<span id="lbl-rvc-prot">0.33</span>)
+                <label class="slider-field">
+                  <span class="slider-head"><span>Protect Consonants</span><b id="lbl-rvc-prot">0.33</b></span>
                   <input type="range" id="rng-rvc-prot" min="0" max="0.5" step="0.02" value="0.33" />
                 </label>
-                <label>RVC Semitone Offset (<span id="lbl-rvc-key">0</span>)
+                <label class="slider-field">
+                  <span class="slider-head"><span>RVC Semitone Offset</span><b id="lbl-rvc-key">0</b></span>
                   <input type="range" id="rng-rvc-key" min="-12" max="12" step="1" value="0" />
                 </label>
+              </div>
+              <label class="check" title="Feeds TalkNet/autotuned melody F0 directly into RVC NSF vocoder for zero-drift singing pitch!">
+                <input type="checkbox" id="chk-rvc-f0lock" checked /> Direct F0 Lock (Best for Singing)
+              </label>
+
+              <hr class="divider" />
+              <div class="compact-grid">
+                <label>Pitch Extractor
+                  <select id="pitch-extractor" class="input">
+                    <option value="rmvpe" selected>RMVPE (Best Singing)</option>
+                    <option value="fcpe">FCPE (Ultra-Fast)</option>
+                    <option value="torchcrepe">torchcrepe (GPU)</option>
+                    <option value="legacy">torchcrepe Viterbi</option>
+                  </select>
+                </label>
+                <label>Super-Res (22k Voices)
+                  <select id="superres-mode" class="input">
+                    <option value="novasr" selected>48 kHz NovaSR</option>
+                    <option value="hifisr">32 kHz HiFi-SR</option>
+                    <option value="off">Off (Raw 22k)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="hint" id="superres-note">Applies to 22.05 kHz voices when RVC is off.</div>
+              <div class="inline-checks">
+                <label class="check" title="Runs on TalkNet text-to-mel only so sustained held AY/EY syllables don't collapse to 'ee'. Real 'ee' (IY) stays untouched.">
+                  <input type="checkbox" id="chk-fix-ay" checked /> Fix TalkNet AY/EY -&gt; "ee" glitch (TalkNet only)
+                </label>
+                <label class="check"><input type="checkbox" id="chk-norm" checked /> Normalize</label>
+                <label class="check"><input type="checkbox" id="chk-srec" /> srec (22k)</label>
               </div>
             </div>
           </div>
         </div>
+      </div>
+    </section>
 
-        <!-- Output History Sidebar -->
-        <aside class="card history-panel">
-          <div class="card-head">
-            <h2>History</h2>
-            <button id="btn-refresh-history" class="btn btn-ghost btn-sm">Refresh</button>
+    <!-- ==================== TAB 2: HISTORY ==================== -->
+    <section id="tab-history" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Generated Audio Clips &amp; Archive</h2>
+          <div class="btn-group">
+            <div class="seg-group">
+              <button id="history-filter-active" class="btn btn-primary btn-sm" type="button">Active Clips</button>
+              <button id="history-filter-archived" class="btn btn-ghost btn-sm" type="button">Archived Folder</button>
+            </div>
+            <input type="text" id="history-search" class="input input-sm" placeholder="Filter by text or voice..." />
+            <span id="history-count" class="pill">0 clips</span>
+            <button id="btn-refresh-history" class="btn btn-secondary btn-sm" type="button">Refresh</button>
           </div>
-          <div id="history-list" class="history-list"></div>
-        </aside>
+        </div>
+        <p class="hint" id="history-folder-hint">Active clips live in <code>outputs/</code>. Archived clips move cleanly to <code>outputs/archived_audio_clips/</code>.</p>
+        <div id="history-list" class="history-grid mt-md"></div>
       </div>
     </section>
 
@@ -250,9 +283,12 @@
         <div class="card">
           <div class="card-head">
             <h2>Train Voice (48 kHz Studio)</h2>
-            <select id="train-existing-projects" class="input input-sm">
-              <option value="">Load existing project...</option>
-            </select>
+            <div class="btn-group">
+              <select id="train-existing-projects" class="input input-sm">
+                <option value="">Load existing project...</option>
+              </select>
+              <button id="btn-train-delete-project" class="btn btn-danger btn-sm hidden" type="button" title="Delete selected training session">Delete Session</button>
+            </div>
           </div>
           <div class="field-row">
             <input type="text" id="train-project-name" class="input grow" placeholder="Voice / Project name (auto-filled when you drop audio)" />
@@ -290,8 +326,9 @@
 
           <div class="field-row wrap mt-md">
             <button id="btn-train-auto" class="btn btn-auto-train btn-lg">1-Click Auto-Prepare &amp; Train (48 kHz)</button>
+            <button id="btn-train-resume" class="btn btn-primary btn-lg" type="button" disabled title="Pick an existing project with saved TalkNet or RVC progress to continue training.">Resume Training</button>
             <button id="btn-toggle-advanced" class="btn btn-secondary btn-lg" type="button" aria-expanded="false">Advanced Train &#9662;</button>
-            <span class="hint">Auto-slices 48 kHz clips, transcribes with Whisper, cleans bad takes, and stops automatically at peak quality.</span>
+            <span class="hint" id="train-resume-hint">Auto-slices 48 kHz clips, transcribes with Whisper, cleans bad takes, and stops automatically at peak quality.</span>
           </div>
         </div>
 
@@ -371,6 +408,12 @@
                 <select id="train-rvc-sr" class="input">
                   <option value="48000" selected>48 kHz (Studio / Singing)</option>
                   <option value="40000">40 kHz (Standard RVC v2)</option>
+                </select>
+              </label>
+              <label title="Base RVC v2 checkpoint to transfer-learn from.">
+                RVC Base Pretrain
+                <select id="train-rvc-pretrain" class="input">
+                  <option value="titan" selected>TITAN Medium (Best All-Around, 48k/40k - Default)</option>
                 </select>
               </label>
               <label>Warm-Start TalkNet From
@@ -500,15 +543,80 @@
                 <th>Capabilities</th>
                 <th>Paired RVC Model</th>
                 <th>Default Shift</th>
-                <th>Action</th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody id="models-tbody"></tbody>
           </table>
         </div>
       </div>
+
+      <div class="card-row mt-md">
+        <div class="card">
+          <div class="card-head">
+            <h2>Saved RVC Models (.pth)</h2>
+          </div>
+          <div class="clips-table-wrap">
+            <table class="clips-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th>Size</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="rvc-models-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Training Sessions (Datasets &amp; Checkpoints)</h2>
+          </div>
+          <div class="clips-table-wrap">
+            <table class="clips-table">
+              <thead>
+                <tr>
+                  <th>Session</th>
+                  <th>Clips / Resume State</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="sessions-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     </section>
   </main>
+
+  <!-- Full-Window Training Launch Effect -->
+  <div id="train-launch-overlay" class="train-launch-overlay hidden" aria-hidden="true">
+    <div class="launch-ring"></div>
+    <div class="launch-scan"></div>
+    <div class="launch-badge">
+      <div class="launch-eq"><span></span><span></span><span></span><span></span><span></span></div>
+      <div class="launch-title" id="train-launch-title">TRAINING LAUNCHED</div>
+      <div class="launch-sub" id="train-launch-sub">Initializing 48 kHz studio pipeline...</div>
+    </div>
+  </div>
+
+  <!-- Double-Confirmation Delete Modal -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2 id="confirm-title">Confirm Delete</h2>
+        <span id="confirm-step-badge" class="badge badge-flag">Step 1 of 2</span>
+      </div>
+      <p id="confirm-body" class="mt-sm"></p>
+      <div class="field-row mt-md" style="justify-content: flex-end;">
+        <button id="confirm-cancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="confirm-next" class="btn btn-warn" type="button">Continue -&gt;</button>
+        <button id="confirm-final" class="btn btn-danger hidden" type="button">Yes, Permanently Delete</button>
+      </div>
+    </div>
+  </div>
 
   <script src="/static/app.js"></script>
 </body>

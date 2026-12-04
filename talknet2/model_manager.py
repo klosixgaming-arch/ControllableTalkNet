@@ -39,6 +39,7 @@ class VoiceModelInfo:
     downloaded: bool = True
     sample_rate: int = 22050
     vocoder_type: str = "hifigan"
+    deletable: bool = False
 
 
 class ModelManager:
@@ -196,6 +197,7 @@ class ModelManager:
                         downloaded=True,
                         sample_rate=voice_sr,
                         vocoder_type=voc_type,
+                        deletable=self._is_managed_path(entry, include_rvc=False),
                     )
                 )
 
@@ -223,6 +225,20 @@ class ModelManager:
             if v.id == voice_id or v.name.lower() == voice_id.lower():
                 return v
         return None
+
+    def _is_managed_path(self, target: Path, include_rvc: bool = True) -> bool:
+        try:
+            res = target.resolve()
+            models_root = Path(self.config.models_dir).resolve()
+            if res.is_relative_to(models_root) and res != models_root:
+                return True
+            if include_rvc:
+                rvc_root = Path(self.config.rvc_models_dir).resolve()
+                if res.is_relative_to(rvc_root) and res != rvc_root:
+                    return True
+        except Exception:
+            pass
+        return False
 
     def list_rvc_models(self) -> list[dict[str, Any]]:
         """List all standalone and per-voice RVC .pth models + matching .index files."""
@@ -254,9 +270,35 @@ class ModelManager:
                         "path": str(pth),
                         "index_path": matched_idx,
                         "size_mb": round(pth.stat().st_size / (1024 * 1024), 1),
+                        "deletable": self._is_managed_path(pth, include_rvc=True),
                     }
                 )
         return results
+
+    def delete_voice(self, voice_id: str) -> str:
+        """Delete a local voice folder inside models_dir (protects external read-only folders)."""
+        info = self.get_voice(voice_id)
+        if not info:
+            raise FileNotFoundError(f"Voice not found: {voice_id}")
+        vdir = Path(info.path)
+        if not self._is_managed_path(vdir, include_rvc=False):
+            raise PermissionError(f"Cannot delete external read-only voice outside models_dir: {vdir}")
+        shutil.rmtree(vdir)
+        return str(vdir)
+
+    def delete_rvc_model(self, path: str) -> str:
+        """Delete a managed RVC .pth model (and sibling matching .index if present)."""
+        target = Path(path)
+        if not target.exists() or not target.is_file():
+            raise FileNotFoundError(f"RVC model not found: {path}")
+        if not self._is_managed_path(target, include_rvc=True):
+            raise PermissionError(f"Cannot delete external read-only RVC model outside models_dir: {target}")
+        stem_low = target.stem.lower()
+        for idx in target.parent.glob("*.index"):
+            if idx.stem.lower() == stem_low or idx.stem.lower().startswith(stem_low):
+                idx.unlink(missing_ok=True)
+        target.unlink()
+        return str(target)
 
     def import_voice_zip(self, zip_bytes: bytes, voice_name: str) -> VoiceModelInfo:
         """Import a zipped TalkNet/Singer (and optional RVC) voice into models/<slug>/."""

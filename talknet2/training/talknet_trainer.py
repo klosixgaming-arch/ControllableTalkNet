@@ -53,6 +53,8 @@ class TalkNetTrainConfig:
     rvc_sample_rate: int = 48000
     rvc_epochs: int = 0
     rvc_batch_size: int = 0  # 0 = auto-safe
+    rvc_pretrain: str = "titan"
+    resume: bool = False
     auto_stop: bool = True
     early_stop_patience: int = 0  # 0 = use preset convergence patience
     train_device: Optional[str] = None
@@ -1065,10 +1067,13 @@ def train_voice_pipeline(
                 auto_stop=train_cfg.auto_stop,
                 patience=rvc_patience,
                 min_epochs=min(80, max(10, train_cfg.rvc_epochs // 3)),
+                pretrain=train_cfg.rvc_pretrain,
+                resume=bool(train_cfg.resume),
             ),
             progress_cb=progress_cb,
             cancel_event=cancel_event,
             stop_early_event=stop_early_event,
+            resume_path=project.root / "rvc_resume.pt",
         )
         result_info["rvc_model"] = str(rvc_pth)
         result_info["rvc_index"] = str(rvc_idx) if rvc_idx else None
@@ -1182,6 +1187,122 @@ def auto_prepare_and_train(
         device=dev,
         cache_dir=cache_dir,
         train_cfg=train_cfg,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        stop_early_event=stop_early_event,
+    )
+
+
+def get_project_resume_info(project: DatasetProject, models_dir: Path) -> dict[str, Any]:
+    """Inspect existing TalkNet / RVC artifacts so the UI can enable 1-click Resume Training cleanly."""
+    vdir = Path(models_dir) / project.slug
+    has_talknet = vdir.exists() and (
+        (vdir / "TalkNetSpect.nemo").exists() or (vdir / "TalkNetSinger.nemo").exists()
+    )
+    resume_pt = project.root / "rvc_resume.pt"
+    has_rvc_resume = resume_pt.exists()
+    rvc_resume_epoch: Optional[int] = None
+    rvc_pretrain: Optional[str] = None
+    meta_p = project.root / "rvc_resume_meta.json"
+    if has_rvc_resume and meta_p.exists():
+        try:
+            rm = json.loads(meta_p.read_text(encoding="utf-8"))
+            rvc_resume_epoch = int(rm.get("epoch")) if rm.get("epoch") is not None else None
+            rvc_pretrain = str(rm.get("pretrain")) if rm.get("pretrain") else None
+        except Exception:
+            pass
+    has_rvc_model = (vdir / f"{project.slug}_rvc.pth").exists()
+    if not has_rvc_model:
+        has_rvc_model = any(vdir.glob("*.pth")) if vdir.exists() else False
+
+    can_resume = bool(has_talknet or has_rvc_resume)
+    parts: list[str] = []
+    if has_talknet:
+        parts.append("TalkNet saved")
+    if has_rvc_resume:
+        parts.append(f"RVC ckpt @ ep {rvc_resume_epoch}" if rvc_resume_epoch else "RVC resume ckpt")
+    elif has_rvc_model:
+        parts.append("RVC .pth saved")
+    elif has_talknet:
+        parts.append("RVC incomplete/missing")
+    summary = ", ".join(parts) if parts else "No prior checkpoint yet"
+    return {
+        "can_resume": can_resume,
+        "has_talknet": has_talknet,
+        "has_rvc_resume": has_rvc_resume,
+        "rvc_resume_epoch": rvc_resume_epoch,
+        "rvc_pretrain": rvc_pretrain,
+        "has_rvc_model": has_rvc_model,
+        "summary": summary,
+    }
+
+
+def resume_voice_training(
+    project: DatasetProject,
+    voice_name: str,
+    output_models_dir: Path,
+    model_manager: ModelManager,
+    parser: ArpabetTextParser,
+    device: torch.device | str,
+    cache_dir: Path,
+    train_cfg: TalkNetTrainConfig,
+    language: str = "en",
+    whisper_model: Optional[str] = None,
+    whisper_getter: Optional[Callable[[], Any]] = None,
+    progress_cb: Optional[Callable[[dict], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    stop_early_event: Optional[threading.Event] = None,
+) -> dict[str, Any]:
+    """Resume interrupted TalkNet/RVC training or continue fine-tuning an existing voice cleanly."""
+    info = get_project_resume_info(project, output_models_dir)
+    if not info["can_resume"]:
+        raise RuntimeError(
+            f"No saved TalkNet or RVC checkpoint found to resume for '{project.slug}'. Start training first."
+        )
+
+    cfg = copy.copy(train_cfg)
+    cfg.resume = True
+    if info["has_talknet"]:
+        cfg.warmstart_voice_id = project.slug
+    # If TalkNet already finished and RVC was cut short or has a resume ckpt while combined mode is selected,
+    # resume directly on RVC without wiping or redoing the completed TalkNet stage!
+    if info["has_talknet"] and cfg.mode in ("talknet_and_rvc", "singer_and_rvc"):
+        if info["has_rvc_resume"] or not info["has_rvc_model"]:
+            cfg.mode = "rvc_only"
+            if progress_cb:
+                progress_cb(
+                    {
+                        "stage": "resume",
+                        "message": f"Resuming {project.slug} ({info['summary']}): continuing RVC v2 directly (keeping finished TalkNet).",
+                    }
+                )
+        elif progress_cb:
+            progress_cb(
+                {
+                    "stage": "resume",
+                    "message": f"Continuing both TalkNet (from saved {project.slug}) and RVC v2 to convergence.",
+                }
+            )
+    elif info["has_talknet"] and progress_cb:
+        progress_cb(
+            {
+                "stage": "resume",
+                "message": f"Continuing TalkNet fine-tuning from saved {project.slug} checkpoint.",
+            }
+        )
+
+    return auto_prepare_and_train(
+        project=project,
+        voice_name=voice_name,
+        output_models_dir=output_models_dir,
+        model_manager=model_manager,
+        parser=parser,
+        device=device,
+        cache_dir=cache_dir,
+        train_cfg=cfg,
+        language=language,
+        whisper_model=whisper_model,
+        whisper_getter=whisper_getter,
         progress_cb=progress_cb,
         cancel_event=cancel_event,
         stop_early_event=stop_early_event,

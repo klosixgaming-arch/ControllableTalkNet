@@ -29,6 +29,114 @@ from talknet2.rvc.models import (
 
 PRETRAINED_HF_REPO = "lj1995/VoiceConversionWebUI"
 
+RVC_PRETRAINS: dict[str, dict[str, object]] = {
+    "titan": {
+        "id": "titan",
+        "label": "TITAN Medium (Best All-Around, 48k/40k - Default)",
+        "description": "High-clarity multi-speaker 48k/40k RVC v2 pretrain (blaise-tk/TITAN).",
+        "sources": {
+            48000: [
+                ("blaise-tk/TITAN", "models/medium/48k/pretrained/G-f048k-TITAN-Medium.pth", "models/medium/48k/pretrained/D-f048k-TITAN-Medium.pth"),
+                ("Politrees/RVC_resources", "pretrained/v2/48k/TITAN/G-f048k-TITAN-Medium.pth", "pretrained/v2/48k/TITAN/D-f048k-TITAN-Medium.pth"),
+            ],
+            40000: [
+                ("blaise-tk/TITAN", "models/medium/40k/pretrained/G-f040k-TITAN-Medium.pth", "models/medium/40k/pretrained/D-f040k-TITAN-Medium.pth"),
+                ("Politrees/RVC_resources", "pretrained/v2/40k/TITAN/G-f040k-TITAN-Medium.pth", "pretrained/v2/40k/TITAN/D-f040k-TITAN-Medium.pth"),
+            ],
+            32000: [
+                ("blaise-tk/TITAN", "models/medium/32k/pretrained/G-f032k-TITAN-Medium.pth", "models/medium/32k/pretrained/D-f032k-TITAN-Medium.pth"),
+                ("Politrees/RVC_resources", "pretrained/v2/32k/TITAN/G-f032k-TITAN-Medium.pth", "pretrained/v2/32k/TITAN/D-f032k-TITAN-Medium.pth"),
+            ],
+        },
+    },
+    "snowie_v31": {
+        "id": "snowie_v31",
+        "label": "Snowie V3.1 (Expressive Singing & Voices, 48k/40k)",
+        "description": "Warm, expressive vocal pretrain tuned for singing and dynamic voices.",
+        "sources": {
+            48000: [
+                ("Politrees/RVC_resources", "pretrained/v2/48k/Snowie/G_SnowieV3.1_48k.pth", "pretrained/v2/48k/Snowie/D_SnowieV3.1_48k.pth"),
+                ("MUSTAR/SnowieV3.1-48k", "G_SnowieV3.1_48k.pth", "D_SnowieV3.1_48k.pth"),
+            ],
+            40000: [
+                ("Politrees/RVC_resources", "pretrained/v2/40k/Snowie/G_SnowieV3.1_40k.pth", "pretrained/v2/40k/Snowie/D_SnowieV3.1_40k.pth"),
+            ],
+            32000: [
+                ("Politrees/RVC_resources", "pretrained/v2/32k/Snowie/G_SnowieV3.1_32k.pth", "pretrained/v2/32k/Snowie/D_SnowieV3.1_32k.pth"),
+            ],
+        },
+    },
+    "klm43": {
+        "id": "klm43",
+        "label": "KLM 4.3 X3 (Crisp High-End Vocals, 48k/40k)",
+        "description": "High-detail pretrain focused on airy consonants and pop vocals.",
+        "sources": {
+            48000: [
+                ("Politrees/RVC_resources", "pretrained/v2/48k/KLM/G_KLM43_X3_48k.pth", "pretrained/v2/48k/KLM/D_KLM43_X3_48k.pth"),
+            ],
+            40000: [
+                ("Politrees/RVC_resources", "pretrained/v2/40k/KLM/G_KLM43_X3_40k.pth", "pretrained/v2/40k/KLM/D_KLM43_X3_40k.pth"),
+            ],
+            32000: [
+                ("Politrees/RVC_resources", "pretrained/v2/48k/KLM/G_KLM43_X3_48k.pth", "pretrained/v2/48k/KLM/D_KLM43_X3_48k.pth"),
+            ],
+        },
+    },
+    "ov2_super": {
+        "id": "ov2_super",
+        "label": "Ov2Super (Fast Convergence, 40k; TITAN at 48k)",
+        "description": "Ultra-fast convergence at 40k (uses TITAN automatically when 48k is selected).",
+        "fallback_pretrain": {48000: "titan"},
+        "sources": {
+            40000: [
+                ("ORVC/Ov2Super", "f0Ov2Super40kG.pth", "f0Ov2Super40kD.pth"),
+                ("Politrees/RVC_resources", "pretrained/v2/40k/Ov2/f0Ov2Super40kG.pth", "pretrained/v2/40k/Ov2/f0Ov2Super40kD.pth"),
+            ],
+            32000: [
+                ("ORVC/Ov2Super", "f0Ov2Super32kG.pth", "f0Ov2Super32kD.pth"),
+                ("Politrees/RVC_resources", "pretrained/v2/32k/Ov2/f0Ov2Super32kG.pth", "pretrained/v2/32k/Ov2/f0Ov2Super32kD.pth"),
+            ],
+        },
+    },
+    "rin_e3": {
+        "id": "rin_e3",
+        "label": "RIN E3 (Bright Upper Range, 40k; Snowie at 48k)",
+        "description": "Crisp treble focus at 40k (uses Snowie V3.1 automatically at 48k).",
+        "fallback_pretrain": {48000: "snowie_v31", 32000: "snowie_v31"},
+        "sources": {
+            40000: [
+                ("MUSTAR/RIN_E3", "RIN_E3_G.pth", "RIN_E3_D.pth"),
+                ("Politrees/RVC_resources", "pretrained/v2/40k/RIN_E/G_RIN_E3.pth", "pretrained/v2/40k/RIN_E/D_RIN_E3.pth"),
+            ],
+        },
+    },
+    "default": {
+        "id": "default",
+        "label": "Stock RVC v2 Official (f0G48k / f0G40k)",
+        "description": "Original lj1995 RVC v2 base weights.",
+        "sources": {
+            48000: [
+                (PRETRAINED_HF_REPO, "pretrained_v2/f0G48k.pth", "pretrained_v2/f0D48k.pth"),
+                ("Politrees/RVC_resources", "pretrained/v2/48k/Default/f0G48k.pth", "pretrained/v2/48k/Default/f0D48k.pth"),
+            ],
+            40000: [
+                (PRETRAINED_HF_REPO, "pretrained_v2/f0G40k.pth", "pretrained_v2/f0D40k.pth"),
+                ("Politrees/RVC_resources", "pretrained/v2/40k/Default/f0G40k.pth", "pretrained/v2/40k/Default/f0D40k.pth"),
+            ],
+            32000: [
+                (PRETRAINED_HF_REPO, "pretrained_v2/f0G32k.pth", "pretrained_v2/f0D32k.pth"),
+            ],
+        },
+    },
+}
+
+
+def list_rvc_pretrains() -> list[dict[str, str]]:
+    return [
+        {"id": str(v["id"]), "label": str(v["label"]), "description": str(v["description"])}
+        for v in RVC_PRETRAINS.values()
+    ]
+
 
 @dataclass
 class RVCTrainConfig:
@@ -42,20 +150,48 @@ class RVCTrainConfig:
     auto_stop: bool = True
     patience: int = 60
     min_epochs: int = 80
+    pretrain: str = "titan"
+    resume: bool = False
 
 
-def download_rvc_pretrained(sample_rate: int, cache_dir: Path) -> tuple[Path, Path]:
-    """Download official RVC v2 pretrained G and D weights for 40k or 48k."""
+def download_rvc_pretrained(sample_rate: int, cache_dir: Path, pretrain: str = "titan") -> tuple[Path, Path, str]:
+    """Download RVC v2 pretrained G and D weights (with mirror and stock fallback)."""
     from huggingface_hub import hf_hub_download
 
-    sr_tag = "48k" if sample_rate >= 48000 else ("32k" if sample_rate <= 32000 else "40k")
-    assets = cache_dir / "assets"
-    assets.mkdir(parents=True, exist_ok=True)
-    g_file = f"pretrained_v2/f0G{sr_tag}.pth"
-    d_file = f"pretrained_v2/f0D{sr_tag}.pth"
-    g_path = Path(hf_hub_download(PRETRAINED_HF_REPO, g_file, local_dir=str(assets)))
-    d_path = Path(hf_hub_download(PRETRAINED_HF_REPO, d_file, local_dir=str(assets)))
-    return g_path, d_path
+    norm_sr = 48000 if sample_rate >= 48000 else (32000 if sample_rate <= 32000 else 40000)
+    key = pretrain if pretrain in RVC_PRETRAINS else "titan"
+    spec = RVC_PRETRAINS[key]
+    fb_map = spec.get("fallback_pretrain")
+    if isinstance(fb_map, dict) and norm_sr in fb_map:
+        key = str(fb_map[norm_sr])
+        spec = RVC_PRETRAINS[key]
+
+    candidates = list(spec.get("sources", {}).get(norm_sr, []))  # type: ignore[union-attr]
+    if key != "default":
+        for item in RVC_PRETRAINS["default"]["sources"].get(norm_sr, []):  # type: ignore[index]
+            candidates.append((item, "default"))
+
+    # Normalize entries cleanly into (pretrain_key, repo, g_file, d_file)
+    attempts: list[tuple[str, str, str, str]] = []
+    for c in candidates:
+        if isinstance(c, tuple) and len(c) == 2 and isinstance(c[0], tuple):
+            repo, gf, df = c[0]
+            attempts.append((str(c[1]), repo, gf, df))
+        else:
+            repo, gf, df = c  # type: ignore[misc]
+            attempts.append((key, repo, gf, df))
+
+    last_err: Optional[Exception] = None
+    for pkey, repo, gf, df in attempts:
+        assets = cache_dir / "assets" / ("rvc_pretrains/" + pkey if pkey != "default" else "")
+        assets.mkdir(parents=True, exist_ok=True)
+        try:
+            g_path = Path(hf_hub_download(repo, gf, local_dir=str(assets)))
+            d_path = Path(hf_hub_download(repo, df, local_dir=str(assets)))
+            return g_path, d_path, pkey
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"Failed to download RVC v2 pretrain '{pretrain}': {last_err}")
 
 
 def _linear_spectrogram(
@@ -246,6 +382,63 @@ def export_rvc_inference_checkpoint(
     return out_pth
 
 
+def _save_rvc_resume_checkpoint(
+    resume_path: Path,
+    epoch: int,
+    best_mel: float,
+    best_epoch: int,
+    ema_mel: Optional[float],
+    sr: int,
+    pretrain: str,
+    net_g: SynthesizerTrnMs768NSFsid,
+    net_d: MultiPeriodDiscriminatorV2,
+    opt_g: torch.optim.Optimizer,
+    opt_d: torch.optim.Optimizer,
+    sched_g,
+    sched_d,
+) -> None:
+    resume_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = resume_path.with_suffix(".pt.tmp")
+    payload = {
+        "epoch": int(epoch),
+        "best_mel": float(best_mel),
+        "best_epoch": int(best_epoch),
+        "ema_mel": float(ema_mel) if ema_mel is not None else None,
+        "sr": int(sr),
+        "pretrain": str(pretrain),
+        "net_g": {k: v.detach().cpu() for k, v in net_g.state_dict().items()},
+        "net_d": {k: v.detach().cpu() for k, v in net_d.state_dict().items()},
+        "opt_g": opt_g.state_dict(),
+        "opt_d": opt_d.state_dict(),
+        "sched_g": sched_g.state_dict(),
+        "sched_d": sched_d.state_dict(),
+    }
+    with open(tmp, "wb") as f:
+        torch.save(payload, f)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(resume_path)
+    try:
+        import json
+
+        meta_p = resume_path.with_name("rvc_resume_meta.json")
+        meta_p.write_text(
+            json.dumps(
+                {
+                    "epoch": int(epoch),
+                    "best_mel": round(float(best_mel), 4),
+                    "best_epoch": int(best_epoch),
+                    "sr": int(sr),
+                    "pretrain": str(pretrain),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
 def train_rvc_v2(
     audio_paths: list[Path],
     output_dir: Path,
@@ -256,6 +449,7 @@ def train_rvc_v2(
     progress_cb: Optional[Callable[[dict], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     stop_early_event: Optional[threading.Event] = None,
+    resume_path: Optional[Path] = None,
 ) -> tuple[Path, Optional[Path]]:
     """
     End-to-end RVC v2 training on native/48kHz audio clips (no transcripts required!).
@@ -331,17 +525,54 @@ def train_rvc_v2(
     # Initialize Generator & Discriminator
     net_g = SynthesizerTrnMs768NSFsid(*cfg, in_channels=768).to(dev)
     net_d = MultiPeriodDiscriminatorV2().to(dev)
-
-    if train_cfg.use_pretrained:
-        emit("rvc_init", f"Loading pretrained RVC v2 base weights ({sr // 1000}k)...")
-        g_pre, d_pre = download_rvc_pretrained(sr, cache_dir)
-        net_g.load_state_dict(torch.load(g_pre, map_location=dev, weights_only=False)["model"], strict=True)
-        net_d.load_state_dict(torch.load(d_pre, map_location=dev, weights_only=False)["model"], strict=True)
-
     opt_g = torch.optim.AdamW(net_g.parameters(), lr=train_cfg.learning_rate, betas=(0.8, 0.99), eps=1e-9)
     opt_d = torch.optim.AdamW(net_d.parameters(), lr=train_cfg.learning_rate, betas=(0.8, 0.99), eps=1e-9)
     sched_g = torch.optim.lr_scheduler.ExponentialLR(opt_g, gamma=0.999875)
     sched_d = torch.optim.lr_scheduler.ExponentialLR(opt_d, gamma=0.999875)
+
+    start_epoch = 1
+    target_epochs = int(train_cfg.epochs)
+    best_mel = float("inf")
+    best_epoch = 1
+    best_g_sd: Optional[dict[str, torch.Tensor]] = None
+    ema_mel: Optional[float] = None
+    used_pretrain = str(train_cfg.pretrain or "titan")
+    resumed_ok = False
+
+    if train_cfg.resume and resume_path is not None and resume_path.exists():
+        try:
+            r_ckpt = torch.load(resume_path, map_location=dev, weights_only=False)
+            if int(r_ckpt.get("sr", 0)) == sr:
+                net_g.load_state_dict(r_ckpt["net_g"], strict=True)
+                net_d.load_state_dict(r_ckpt["net_d"], strict=True)
+                opt_g.load_state_dict(r_ckpt["opt_g"])
+                opt_d.load_state_dict(r_ckpt["opt_d"])
+                if "sched_g" in r_ckpt:
+                    sched_g.load_state_dict(r_ckpt["sched_g"])
+                if "sched_d" in r_ckpt:
+                    sched_d.load_state_dict(r_ckpt["sched_d"])
+                start_epoch = int(r_ckpt["epoch"]) + 1
+                best_mel = float(r_ckpt.get("best_mel", best_mel))
+                best_epoch = int(r_ckpt.get("best_epoch", 1))
+                ema_mel = r_ckpt.get("ema_mel")
+                used_pretrain = str(r_ckpt.get("pretrain", used_pretrain))
+                best_g_sd = {k: v.detach().cpu().clone() for k, v in net_g.state_dict().items()}
+                if start_epoch > target_epochs:
+                    target_epochs = start_epoch + max(80, target_epochs // 2)
+                resumed_ok = True
+                emit("rvc_init", f"Resuming RVC v2 training from epoch {start_epoch - 1} (best mel={best_mel:.2f}, pretrain={used_pretrain}) -> target {target_epochs} epochs.")
+        except Exception as exc:
+            emit("rvc_warn", f"Could not load resume checkpoint ({exc}); starting fresh from pretrain.")
+            resumed_ok = False
+
+    if not resumed_ok and train_cfg.use_pretrained:
+        emit("rvc_init", f"Loading pretrained RVC v2 weights ({used_pretrain}, {sr // 1000}k)...")
+        g_pre, d_pre, actual_pkey = download_rvc_pretrained(sr, cache_dir, pretrain=used_pretrain)
+        used_pretrain = actual_pkey
+        g_ckpt = torch.load(g_pre, map_location=dev, weights_only=False)
+        d_ckpt = torch.load(d_pre, map_location=dev, weights_only=False)
+        net_g.load_state_dict(g_ckpt["model"] if "model" in g_ckpt else g_ckpt, strict=True)
+        net_d.load_state_dict(d_ckpt["model"] if "model" in d_ckpt else d_ckpt, strict=True)
 
     ds = _RVCSliceDataset(items, hop_size=hop_size, segment_frames=segment_frames)
     cur_bs = max(1, min(int(train_cfg.batch_size), len(ds)))
@@ -351,15 +582,12 @@ def train_rvc_v2(
     net_d.train()
     out_pth = output_dir / f"{voice_name}_rvc.pth"
     global_step = 0
-    best_mel = float("inf")
-    best_epoch = 1
-    best_g_sd: Optional[dict[str, torch.Tensor]] = None
-    ema_mel: Optional[float] = None
-    warm_ep = min(5, max(1, train_cfg.epochs // 10))
-    min_ep = min(int(train_cfg.min_epochs), max(10, train_cfg.epochs // 2))
+    warm_ep = min(5, max(1, target_epochs // 10))
+    min_ep = min(int(train_cfg.min_epochs), max(10, target_epochs // 2))
     rvc_patience = max(10, int(train_cfg.patience))
 
-    for epoch in range(1, train_cfg.epochs + 1):
+    last_completed_epoch = start_epoch - 1
+    for epoch in range(start_epoch, target_epochs + 1):
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Training cancelled by user")
         if stop_early_event and stop_early_event.is_set():
@@ -435,6 +663,7 @@ def train_rvc_v2(
 
         sched_g.step()
         sched_d.step()
+        last_completed_epoch = epoch
 
         avg_mel = ep_mel_loss / max(n_batches, 1)
         ema_mel = avg_mel if ema_mel is None else (0.75 * ema_mel + 0.25 * avg_mel)
@@ -449,30 +678,41 @@ def train_rvc_v2(
 
         emit(
             "rvc_train",
-            f"RVC Ep {epoch}/{train_cfg.epochs} | mel={avg_mel:.2f} (best={best_mel:.2f}@{best_epoch}) | G={ep_g_loss / max(n_batches, 1):.2f} | D={ep_d_loss / max(n_batches, 1):.2f}",
+            f"RVC Ep {epoch}/{target_epochs} | mel={avg_mel:.2f} (best={best_mel:.2f}@{best_epoch}) | G={ep_g_loss / max(n_batches, 1):.2f} | D={ep_d_loss / max(n_batches, 1):.2f}",
             epoch=epoch,
-            total_epochs=train_cfg.epochs,
-            progress=epoch / train_cfg.epochs,
+            total_epochs=target_epochs,
+            progress=epoch / target_epochs,
             loss=round(avg_mel, 4),
             val_loss=round(ema_mel, 4),
             best_loss=round(best_mel, 4),
             best_epoch=best_epoch,
             lr=cur_lr,
             patience=no_improve,
-            max_patience=rvc_patience if (train_cfg.auto_stop and train_cfg.epochs >= 40) else None,
+            max_patience=rvc_patience if (train_cfg.auto_stop and target_epochs >= 40) else None,
             loss_g=round(ep_g_loss / max(n_batches, 1), 4),
             loss_d=round(ep_d_loss / max(n_batches, 1), 4),
         )
 
         if epoch % train_cfg.save_every_epochs == 0:
             export_rvc_inference_checkpoint(net_g, cfg, sr, out_pth)
+            if resume_path is not None:
+                _save_rvc_resume_checkpoint(
+                    resume_path, epoch, best_mel, best_epoch, ema_mel, sr, used_pretrain,
+                    net_g, net_d, opt_g, opt_d, sched_g, sched_d,
+                )
 
-        if train_cfg.auto_stop and train_cfg.epochs >= 40 and epoch >= min_ep and no_improve >= rvc_patience:
+        if train_cfg.auto_stop and target_epochs >= 40 and epoch >= min_ep and no_improve >= rvc_patience:
             emit(
                 "rvc_train",
                 f"RVC converged! Best smoothed mel={best_mel:.2f} at epoch {best_epoch}. Exporting best weights.",
             )
             break
+
+    if resume_path is not None and last_completed_epoch >= start_epoch:
+        _save_rvc_resume_checkpoint(
+            resume_path, last_completed_epoch, best_mel, best_epoch, ema_mel, sr, used_pretrain,
+            net_g, net_d, opt_g, opt_d, sched_g, sched_d,
+        )
 
     if best_g_sd is not None:
         net_g.load_state_dict(best_g_sd)

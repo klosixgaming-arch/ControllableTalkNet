@@ -266,3 +266,162 @@ def test_48k_11block_warmstart_config_and_multi_gpu_selection():
     snap = jm.get(st.job_id)
     assert snap is not None and snap["metrics"]["val_loss"] == 1.4 and snap["metrics"]["best_epoch"] == 1
     assert snap["loss_history"][0]["val_loss"] == 1.4
+
+
+def test_resume_rvc_pretrains_history_archive_and_deletes(tmp_path: Path, monkeypatch):
+    import json
+    from fastapi.testclient import TestClient
+    import server.app as sa
+    from talknet2.config import AppConfig
+    from talknet2.pipeline import ControllableTalkNet2
+    from talknet2.rvc.trainer import RVC_PRETRAINS, RVCTrainConfig, list_rvc_pretrains
+    from talknet2.training.talknet_trainer import DatasetProject, get_project_resume_info
+
+    # 1. Multi-pretrain catalog + TITAN default
+    expected_keys = {"titan", "snowie_v31", "klm43", "ov2_super", "rin_e3", "default"}
+    assert expected_keys.issubset(set(RVC_PRETRAINS.keys()))
+    listed = list_rvc_pretrains()
+    assert len(listed) >= len(expected_keys)
+    assert listed[0]["id"] == "titan"
+    assert RVCTrainConfig().pretrain == "titan"
+
+    # 2. Isolated config + archive directory
+    ext_dir = tmp_path / "ext_models"
+    cfg = AppConfig(
+        device="cpu",
+        train_device="cpu",
+        models_dir=str(tmp_path / "models"),
+        extra_model_dirs=[str(ext_dir)],
+        rvc_models_dir=str(tmp_path / "rvc"),
+        cache_dir=str(tmp_path / "cache"),
+        outputs_dir=str(tmp_path / "outputs"),
+        archive_dir=str(tmp_path / "outputs" / "archived_audio_clips"),
+        training_dir=str(tmp_path / "training_runs"),
+        reference_dir=str(tmp_path / "refs"),
+    )
+    cfg.ensure_dirs()
+    assert Path(cfg.archive_dir).is_dir()
+
+    eng = ControllableTalkNet2(cfg)
+    monkeypatch.setattr(sa, "_engine", eng)
+    client = TestClient(sa.app)
+
+    # 3. /api/system exposes pretrains & / HTML preserves old markers + adds new UI
+    sys_resp = client.get("/api/system")
+    assert sys_resp.status_code == 200
+    sys_data = sys_resp.json()
+    assert "rvc_pretrains" in sys_data
+    assert sys_data["rvc_pretrains"][0]["id"] == "titan"
+
+    html = client.get("/").text
+    for required in (
+        "theme-select",
+        "ctn2_theme",
+        "btn-train-auto",
+        "chk-fix-ay",
+        "48 kHz (Default)",
+        "tab-history",
+        "btn-train-resume",
+        "train-launch-overlay",
+        "btn-toggle-pianoroll",
+        "piano-roll-drawer",
+        "train-rvc-pretrain",
+        "confirm-modal",
+        "slider-head",
+    ):
+        assert required in html, f"Missing UI marker: {required}"
+
+    # 4. History & Archive lifecycle
+    out_dir = Path(cfg.outputs_dir)
+    arch_dir = Path(cfg.archive_dir)
+    (out_dir / "clip_001.wav").write_bytes(b"RIFFdummywav")
+    (out_dir / "clip_001.json").write_text(
+        json.dumps({"id": "clip_001", "filename": "clip_001.wav", "text": "hello"}),
+        encoding="utf-8",
+    )
+
+    h_active = client.get("/api/history?archived=false")
+    assert h_active.status_code == 200
+    assert [i["id"] for i in h_active.json()["items"]] == ["clip_001"]
+
+    arch_resp = client.post("/api/history/clip_001/archive")
+    assert arch_resp.status_code == 200
+    assert (arch_dir / "clip_001.wav").exists()
+    assert (arch_dir / "clip_001.json").exists()
+    assert not (out_dir / "clip_001.wav").exists()
+
+    assert client.get("/api/history?archived=false").json()["items"] == []
+    h_arch = client.get("/api/history?archived=true").json()["items"]
+    assert len(h_arch) == 1 and h_arch[0]["id"] == "clip_001"
+    assert h_arch[0]["audio_url"] == "/api/outputs/archived/clip_001.wav"
+    assert client.get("/api/outputs/archived/clip_001.wav").status_code == 200
+
+    unarch_resp = client.post("/api/history/clip_001/unarchive")
+    assert unarch_resp.status_code == 200
+    assert (out_dir / "clip_001.wav").exists()
+    assert not (arch_dir / "clip_001.wav").exists()
+
+    assert client.post("/api/history/clip_001/archive").status_code == 200
+    del_hist = client.delete("/api/history/clip_001?archived=true")
+    assert del_hist.status_code == 200 and del_hist.json()["deleted"] is True
+    assert not (arch_dir / "clip_001.wav").exists()
+    assert not (arch_dir / "clip_001.json").exists()
+
+    # 5. Resume detection + managed vs external read-only deletion
+    managed_vdir = Path(cfg.models_dir) / "myvoice"
+    managed_vdir.mkdir(parents=True, exist_ok=True)
+    (managed_vdir / "TalkNetSpect.nemo").write_bytes(b"nemo")
+    (managed_vdir / "myvoice_rvc.pth").write_bytes(b"pth")
+
+    ext_vdir = ext_dir / "ext_legacy_ro"
+    ext_vdir.mkdir(parents=True, exist_ok=True)
+    (ext_vdir / "TalkNetSpect.nemo").write_bytes(b"nemo")
+
+    proj = DatasetProject(Path(cfg.training_dir), "myvoice")
+    proj.root.mkdir(parents=True, exist_ok=True)
+    (proj.root / "rvc_resume.pt").write_bytes(b"ckpt")
+    (proj.root / "rvc_resume_meta.json").write_text(
+        json.dumps({"epoch": 15, "pretrain": "titan"}),
+        encoding="utf-8",
+    )
+
+    rinfo = get_project_resume_info(proj, Path(cfg.models_dir))
+    assert rinfo["can_resume"] is True
+    assert rinfo["has_talknet"] is True
+    assert rinfo["has_rvc_resume"] is True
+    assert rinfo["rvc_resume_epoch"] == 15
+    assert rinfo["rvc_pretrain"] == "titan"
+    assert rinfo["has_rvc_model"] is True
+
+    # Delete training session
+    del_proj = client.delete("/api/train/projects/myvoice")
+    assert del_proj.status_code == 200 and del_proj.json()["deleted"] is True
+    assert not proj.root.exists()
+
+    # Delete managed voice succeeds; external read-only voice returns 403
+    voices = {v["id"]: v for v in client.get("/api/voices").json()["voices"]}
+    assert voices["myvoice"]["deletable"] is True
+    assert voices["ext_legacy_ro"]["deletable"] is False
+
+    assert client.delete("/api/voices/myvoice").status_code == 200
+    assert not managed_vdir.exists()
+
+    ro_del = client.delete("/api/voices/ext_legacy_ro")
+    assert ro_del.status_code == 403
+    assert ext_vdir.exists()
+
+    # Delete managed RVC model + sibling index succeeds; external RVC returns 403
+    rvc_pth = Path(cfg.rvc_models_dir) / "custom.pth"
+    rvc_idx = Path(cfg.rvc_models_dir) / "custom.index"
+    rvc_pth.write_bytes(b"pth")
+    rvc_idx.write_bytes(b"idx")
+    ext_pth = tmp_path / "outside.pth"
+    ext_pth.write_bytes(b"ext")
+
+    assert client.delete("/api/rvc/models", params={"path": str(rvc_pth)}).status_code == 200
+    assert not rvc_pth.exists() and not rvc_idx.exists()
+
+    ext_rvc_del = client.delete("/api/rvc/models", params={"path": str(ext_pth)})
+    assert ext_rvc_del.status_code == 403
+    assert ext_pth.exists()
+

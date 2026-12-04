@@ -20,6 +20,10 @@ const state = {
   lastLossHistory: [],
   lastLossMetrics: null,
   accelerators: [],
+  rvcPretrains: [],
+  historyArchived: false,
+  historyItems: [],
+  trainProjects: [],
 };
 
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
@@ -105,11 +109,16 @@ $$("#main-tabs .tab").forEach((btn) => {
     $$(".tab-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     $(`#tab-${btn.dataset.tab}`).classList.add("active");
+    if (btn.dataset.tab === "history") loadHistory();
     if (btn.dataset.tab === "train") {
       loadTrainProjects();
       syncActiveTrainJob();
     }
-    if (btn.dataset.tab === "models") renderModelsTable();
+    if (btn.dataset.tab === "models") {
+      loadTrainProjects();
+      renderModelsTable();
+      renderRvcModelsTable();
+    }
   });
 });
 
@@ -178,6 +187,15 @@ async function initSystem() {
   $("#cfg-whisper").value = cfg.whisper_model || "openai/whisper-large-v3-turbo";
   $("#cfg-extra-dirs").value = (cfg.extra_model_dirs || []).join("\n");
   $("#cfg-onnx").checked = !!cfg.use_onnx_inference;
+
+  state.rvcPretrains = data.rvc_pretrains || [];
+  if ($("#train-rvc-pretrain") && state.rvcPretrains.length) {
+    const prev = $("#train-rvc-pretrain").value || "titan";
+    $("#train-rvc-pretrain").innerHTML = state.rvcPretrains
+      .map((p) => `<option value="${p.id}" title="${p.description}">${p.label}</option>`)
+      .join("");
+    $("#train-rvc-pretrain").value = state.rvcPretrains.some((p) => p.id === prev) ? prev : "titan";
+  }
 }
 
 if ($("#topbar-gpu-select")) {
@@ -232,6 +250,7 @@ async function loadRvcModels() {
   $("#rvc-select").innerHTML =
     `<option value="">(Use Voice's Paired RVC Model)</option>` +
     state.rvcModels.map((m) => `<option value="${m.path}">${m.name} (${m.size_mb} MB)</option>`).join("");
+  renderRvcModelsTable();
 }
 
 async function loadReferences() {
@@ -256,6 +275,14 @@ function onVoiceSelected() {
   $("#voice-badges").innerHTML = badges.join("");
   $("#voice-notes").textContent = v.notes || `Loaded from: ${v.path}`;
 
+  // Automatically enable RVC by default whenever the selected TalkNet voice has a paired RVC model
+  if (v.rvc_model) {
+    $("#rvc-select").value = "";
+    $("#chk-rvc").checked = true;
+  } else if (!$("#rvc-select").value) {
+    $("#chk-rvc").checked = false;
+  }
+
   $("#superres-mode").disabled = is48k;
   $("#chk-srec").disabled = is48k;
   $("#superres-note").textContent = is48k
@@ -275,14 +302,31 @@ function onVoiceSelected() {
 }
 
 $("#voice-select").addEventListener("change", onVoiceSelected);
+if ($("#batch-voice")) {
+  $("#batch-voice").addEventListener("change", () => {
+    const bv = state.voices.find((x) => x.id === $("#batch-voice").value);
+    if ($("#batch-rvc")) $("#batch-rvc").checked = !!(bv && bv.rvc_model);
+  });
+}
 $("#btn-refresh-voices").addEventListener("click", () => { loadVoices(); loadRvcModels(); });
 $("#chk-dra").addEventListener("change", (e) => {
   $("#ref-card").style.opacity = e.target.checked ? "0.45" : "1";
 });
 
+if ($("#btn-toggle-pianoroll")) {
+  $("#btn-toggle-pianoroll").addEventListener("click", () => {
+    const drawer = $("#piano-roll-drawer");
+    const isHidden = drawer.classList.toggle("hidden");
+    $("#btn-toggle-pianoroll").innerHTML = isHidden ? "Piano Roll &amp; Tune &#9662;" : "Hide Piano Roll &#9652;";
+    $("#btn-toggle-pianoroll").setAttribute("aria-expanded", String(!isHidden));
+    if (!isHidden) drawPianoRoll();
+  });
+}
+
 // ---------------- Reference Upload, Mic Recording & Analysis ----------------
 const refDrop = $("#ref-dropzone");
 const refInput = $("#ref-file-input");
+if ($("#btn-upload-ref")) $("#btn-upload-ref").addEventListener("click", () => refInput.click());
 refDrop.addEventListener("click", () => refInput.click());
 refDrop.addEventListener("dragover", (e) => { e.preventDefault(); refDrop.classList.add("dragover"); });
 refDrop.addEventListener("dragleave", () => refDrop.classList.remove("dragover"));
@@ -682,38 +726,67 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-// ---------------- History ----------------
+// ---------------- Dedicated History & Archive Tab ----------------
 async function loadHistory() {
-  const data = await api("/api/history?limit=30");
+  const data = await api(`/api/history?limit=150&archived=${state.historyArchived ? "true" : "false"}`);
+  state.historyItems = data.items || [];
+  renderHistoryList();
+}
+
+function renderHistoryList() {
   const list = $("#history-list");
-  if (!data.items.length) {
-    list.innerHTML = `<p class="hint">Generated clips appear here automatically.</p>`;
+  if (!list) return;
+  const q = ($("#history-search")?.value || "").trim().toLowerCase();
+  const filtered = q
+    ? state.historyItems.filter(
+        (it) =>
+          (it.voice_name || "").toLowerCase().includes(q) ||
+          (it.transcript || "").toLowerCase().includes(q) ||
+          (it.filename || "").toLowerCase().includes(q)
+      )
+    : state.historyItems;
+
+  if ($("#history-count")) {
+    $("#history-count").textContent = `${filtered.length} ${state.historyArchived ? "archived" : "active"} clip(s)`;
+  }
+  if (!filtered.length) {
+    list.innerHTML = `<p class="hint">${
+      state.historyArchived ? "No clips in the archive folder yet." : "Generated clips appear here automatically."
+    }</p>`;
     return;
   }
-  list.innerHTML = data.items
-    .map(
-      (it) => `
+
+  list.innerHTML = filtered
+    .map((it) => {
+      const audioSrc = it.audio_url || `${state.historyArchived ? "/api/outputs/archived" : "/api/outputs"}/${encodeURIComponent(it.filename)}`;
+      const dur = it.duration_sec != null ? `${it.duration_sec}s` : "";
+      const sr = it.sample_rate ? `${Math.round(it.sample_rate / 1000)}k` : "";
+      const meta = [dur, sr, it.timings_ms?.total ? `${it.timings_ms.total}ms` : ""].filter(Boolean).join(" · ");
+      return `
     <div class="history-item">
       <div class="h-top">
         <span>${it.voice_name}${it.used_rvc ? " +RVC" : ""}</span>
-        <span class="muted">${it.timings_ms?.total || "?"}ms</span>
+        <span class="muted">${meta}</span>
       </div>
-      <div class="h-text" title="${it.transcript}">${it.transcript}</div>
-      <audio controls src="/api/outputs/${encodeURIComponent(it.filename)}"></audio>
+      <div class="h-text" title="${(it.transcript || "").replace(/"/g, "&quot;")}">${it.transcript || ""}</div>
+      <audio controls src="${audioSrc}"></audio>
       <div class="btn-group mt-sm">
-        <button class="btn btn-ghost btn-sm" data-reload='${encodeURIComponent(JSON.stringify(it.settings))}'>Reload Settings</button>
-        <a class="btn btn-ghost btn-sm" href="/api/outputs/${encodeURIComponent(it.filename)}" download>Save</a>
+        <button class="btn btn-secondary btn-sm" data-reload='${encodeURIComponent(JSON.stringify(it.settings || {}))}'>Reload</button>
+        <a class="btn btn-ghost btn-sm" href="${audioSrc}" download="${it.filename}">Save</a>
+        <button class="btn btn-ghost btn-sm" data-arch-id="${it.id}">${state.historyArchived ? "Restore" : "Archive"}</button>
+        <button class="btn btn-danger btn-sm" data-del-id="${it.id}" data-del-name="${(it.filename || it.id).replace(/"/g, "&quot;")}">Delete</button>
       </div>
-    </div>`
-    )
+    </div>`;
+    })
     .join("");
 
   list.querySelectorAll("[data-reload]").forEach((b) => {
     b.addEventListener("click", () => {
       const s = JSON.parse(decodeURIComponent(b.dataset.reload));
-      $("#voice-select").value = s.voice_id;
-      $("#transcript").value = s.transcript;
+      if (s.voice_id) $("#voice-select").value = s.voice_id;
+      $("#transcript").value = s.transcript || "";
       $("#chk-dra").checked = !!s.disable_reference;
+      $("#ref-card").style.opacity = $("#chk-dra").checked ? "0.45" : "1";
       $("#rng-shift").value = s.pitch_shift_semitones || 0;
       $("#lbl-shift").textContent = s.pitch_shift_semitones || 0;
       $("#chk-srec").checked = !!s.use_srec;
@@ -723,6 +796,7 @@ async function loadHistory() {
         $("#superres-mode").value = s.use_superres === false ? "off" : "novasr";
       }
       $("#chk-fix-ay").checked = s.fix_ay_diphthongs !== false;
+      onVoiceSelected();
       if (s.autotune) {
         $("#chk-autotune").checked = !!s.autotune.enabled;
         $("#at-mode").value = s.autotune.mode || "pre";
@@ -733,11 +807,122 @@ async function loadHistory() {
         $("#chk-rvc").checked = !!s.rvc.enabled;
         $("#chk-rvc-f0lock").checked = s.rvc.f0_lock !== false;
       }
-      onVoiceSelected();
+      const synthTab = $(`#main-tabs .tab[data-tab="synth"]`);
+      if (synthTab) synthTab.click();
+    });
+  });
+
+  list.querySelectorAll("[data-arch-id]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const id = b.dataset.archId;
+      const ep = state.historyArchived ? `/api/history/${encodeURIComponent(id)}/unarchive` : `/api/history/${encodeURIComponent(id)}/archive`;
+      await api(ep, { method: "POST" });
+      await loadHistory();
+    });
+  });
+
+  list.querySelectorAll("[data-del-id]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const id = b.dataset.delId;
+      const fn = b.dataset.delName;
+      askConfirm(
+        "Delete Audio Clip",
+        `Permanently delete audio clip '${fn}' from disk? You can cancel and use Archive instead.`,
+        async () => {
+          await api(`/api/history/${encodeURIComponent(id)}?archived=${state.historyArchived ? "true" : "false"}`, {
+            method: "DELETE",
+          });
+          await loadHistory();
+        },
+        false
+      );
     });
   });
 }
+
+if ($("#history-filter-active")) {
+  $("#history-filter-active").addEventListener("click", () => {
+    state.historyArchived = false;
+    $("#history-filter-active").className = "btn btn-primary btn-sm";
+    $("#history-filter-archived").className = "btn btn-ghost btn-sm";
+    loadHistory();
+  });
+}
+if ($("#history-filter-archived")) {
+  $("#history-filter-archived").addEventListener("click", () => {
+    state.historyArchived = true;
+    $("#history-filter-archived").className = "btn btn-primary btn-sm";
+    $("#history-filter-active").className = "btn btn-ghost btn-sm";
+    loadHistory();
+  });
+}
+if ($("#history-search")) $("#history-search").addEventListener("input", renderHistoryList);
 $("#btn-refresh-history").addEventListener("click", loadHistory);
+
+// ---------------- Double-Confirmation Modal & Fullscreen Train Animation ----------------
+let _confirmState = { fn: null, doubleStep: true, step: 1, title: "", msg: "" };
+
+function askConfirm(title, message, onConfirm, doubleStep = true) {
+  _confirmState = { fn: onConfirm, doubleStep, step: 1, title, msg: message };
+  $("#confirm-title").textContent = title;
+  $("#confirm-body").textContent = message;
+  if (doubleStep) {
+    $("#confirm-step-badge").textContent = "Step 1 of 2";
+    $("#confirm-step-badge").classList.remove("hidden");
+    $("#confirm-next").classList.remove("hidden");
+    $("#confirm-final").classList.add("hidden");
+  } else {
+    $("#confirm-step-badge").classList.add("hidden");
+    $("#confirm-next").classList.add("hidden");
+    $("#confirm-final").classList.remove("hidden");
+  }
+  $("#confirm-modal").classList.remove("hidden");
+}
+
+if ($("#confirm-cancel")) {
+  $("#confirm-cancel").addEventListener("click", () => {
+    $("#confirm-modal").classList.add("hidden");
+    _confirmState.fn = null;
+  });
+}
+if ($("#confirm-next")) {
+  $("#confirm-next").addEventListener("click", () => {
+    _confirmState.step = 2;
+    $("#confirm-step-badge").textContent = "Step 2 of 2 (Final)";
+    $("#confirm-body").textContent = `FINAL WARNING: ${_confirmState.msg} This cannot be undone.`;
+    $("#confirm-next").classList.add("hidden");
+    $("#confirm-final").classList.remove("hidden");
+  });
+}
+if ($("#confirm-final")) {
+  $("#confirm-final").addEventListener("click", async () => {
+    const fn = _confirmState.fn;
+    $("#confirm-modal").classList.add("hidden");
+    _confirmState.fn = null;
+    if (fn) {
+      try {
+        await fn();
+      } catch (err) {
+        alert(`Delete error: ${err.message}`);
+      }
+    }
+  });
+}
+
+let _launchOverlayTimer = null;
+function playTrainLaunchAnimation(title = "TRAINING LAUNCHED", subtitle = "Preparing 48 kHz studio pipeline...") {
+  const el = $("#train-launch-overlay");
+  if (!el) return;
+  $("#train-launch-title").textContent = title;
+  $("#train-launch-sub").textContent = subtitle;
+  el.classList.add("hidden");
+  void el.offsetWidth;
+  el.classList.remove("hidden");
+  clearTimeout(_launchOverlayTimer);
+  _launchOverlayTimer = setTimeout(() => {
+    el.classList.add("hidden");
+  }, 1550);
+}
 
 // ---------------- Easy Train Wizard ----------------
 const trainDrop = $("#train-dropzone");
@@ -765,12 +950,26 @@ function getProjectName() {
 
 async function loadTrainProjects() {
   const data = await api("/api/train/projects");
+  state.trainProjects = data.projects || [];
+  const curName = $("#train-project-name")?.value.trim() || "";
   const sel = $("#train-existing-projects");
-  sel.innerHTML =
-    `<option value="">Load existing project...</option>` +
-    (data.projects || [])
-      .map((p) => `<option value="${p.project}">${p.project} (${p.enabled_clips} clips, ${p.total_minutes}m)</option>`)
-      .join("");
+  if (sel) {
+    sel.innerHTML =
+      `<option value="">Load existing project...</option>` +
+      state.trainProjects
+        .map((p) => {
+          const tag = p.resume_info?.has_rvc_resume ? ` · Resume RVC ep ${p.resume_info.rvc_resume_epoch || "?"}` : (p.resume_info?.has_talknet ? " · Saved" : "");
+          return `<option value="${p.project}">${p.project} (${p.enabled_clips} clips, ${p.total_minutes}m${tag})</option>`;
+        })
+        .join("");
+    if (curName && state.trainProjects.some((p) => p.project === curName)) {
+      sel.value = curName;
+    }
+  }
+  const matched = state.trainProjects.find((p) => p.project.toLowerCase() === curName.toLowerCase());
+  if (matched) renderResumeUi(matched);
+  else renderResumeUi(null);
+  renderSessionsTable();
 }
 
 $("#train-existing-projects").addEventListener("change", async (e) => {
@@ -778,6 +977,13 @@ $("#train-existing-projects").addEventListener("change", async (e) => {
   $("#train-project-name").value = e.target.value;
   await loadTrainClips();
 });
+if ($("#train-project-name")) {
+  $("#train-project-name").addEventListener("input", () => {
+    const val = $("#train-project-name").value.trim().toLowerCase();
+    const matched = state.trainProjects.find((p) => p.project.toLowerCase() === val);
+    renderResumeUi(matched || null);
+  });
+}
 
 async function uploadTrainFiles(fileList) {
   let name = $("#train-project-name").value.trim();
@@ -843,6 +1049,25 @@ function updateTrainStepper(stats) {
   s4.lastElementChild.textContent = stats.quality_tier || "--";
 }
 
+function renderResumeUi(stats) {
+  const btn = $("#btn-train-resume");
+  const delBtn = $("#btn-train-delete-project");
+  const hint = $("#train-resume-hint");
+  const ri = stats?.resume_info;
+  if (btn) {
+    btn.disabled = !(ri && ri.can_resume);
+    btn.title = ri ? ri.summary : "Pick an existing project with saved TalkNet or RVC progress to continue training.";
+  }
+  if (delBtn) {
+    delBtn.classList.toggle("hidden", !(stats && stats.project));
+  }
+  if (hint) {
+    hint.textContent = ri && ri.can_resume
+      ? `Checkpoint detected (${ri.summary}): click Resume Training to continue without losing progress.`
+      : "Auto-slices 48 kHz clips, transcribes with Whisper, cleans bad takes, and stops automatically at peak quality.";
+  }
+}
+
 function renderTrainStats(stats) {
   if (!stats) return;
   $("#train-stats-bar").textContent =
@@ -854,6 +1079,7 @@ function renderTrainStats(stats) {
   } else {
     wb.classList.add("hidden");
   }
+  renderResumeUi(stats);
   updateTrainStepper(stats);
 }
 
@@ -948,6 +1174,7 @@ function buildTrainRequestBody(name) {
     batch_size: parseInt($("#train-batch").value || "0", 10),
     rvc_sample_rate: parseInt($("#train-rvc-sr").value || "48000", 10),
     rvc_batch_size: parseInt($("#train-rvc-batch").value || "0", 10),
+    rvc_pretrain: $("#train-rvc-pretrain")?.value || "titan",
     train_device: $("#train-device")?.value || "same",
   };
 }
@@ -961,11 +1188,49 @@ $("#btn-train-auto").addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(buildTrainRequestBody(name)),
     });
+    playTrainLaunchAnimation("TRAINING LAUNCHED", `Auto-preparing & training '${name}' at 48 kHz...`);
     startPollingTrainJob();
   } catch (err) {
     alert(err.message);
   }
 });
+
+if ($("#btn-train-resume")) {
+  $("#btn-train-resume").addEventListener("click", async () => {
+    const name = getProjectName();
+    if (!name) return;
+    try {
+      await api(`/api/train/projects/${encodeURIComponent(name)}/resume`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildTrainRequestBody(name)),
+      });
+      playTrainLaunchAnimation("RESUMING TRAINING", `Continuing '${name}' from saved checkpoint...`);
+      startPollingTrainJob();
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+}
+
+if ($("#btn-train-delete-project")) {
+  $("#btn-train-delete-project").addEventListener("click", () => {
+    const name = getProjectName();
+    if (!name) return;
+    askConfirm(
+      "Delete Training Session",
+      `Delete training session '${name}' (all uploaded raw audio, sliced 48k clips, and resume checkpoints)?`,
+      async () => {
+        await api(`/api/train/projects/${encodeURIComponent(name)}`, { method: "DELETE" });
+        $("#train-project-name").value = "";
+        $("#train-clips-tbody").innerHTML = `<tr><td colspan="6" class="muted center">No sliced clips yet.</td></tr>`;
+        $("#train-stats-bar").textContent = "Training session deleted.";
+        await loadTrainProjects();
+      },
+      true
+    );
+  });
+}
 
 $("#btn-train-start").addEventListener("click", async () => {
   const name = getProjectName();
@@ -976,6 +1241,7 @@ $("#btn-train-start").addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(buildTrainRequestBody(name)),
     });
+    playTrainLaunchAnimation("TRAINING LAUNCHED", `Training '${name}' on clips at 48 kHz...`);
     startPollingTrainJob();
   } catch (err) {
     alert(err.message);
@@ -1144,6 +1410,7 @@ function renderTrainJobSnapshot(j) {
   drawLossChart(state.lastLossHistory, state.lastLossMetrics);
 
   const running = j.status === "running";
+  $("#train-progress-box").classList.toggle("training-active", running);
   if ($("#btn-train-cancel")) $("#btn-train-cancel").classList.toggle("hidden", !running);
   if ($("#btn-train-stop-early")) {
     $("#btn-train-stop-early").classList.toggle("hidden", !(running && j.kind === "train"));
@@ -1311,7 +1578,10 @@ function renderModelsTable() {
         </select>
       </td>
       <td><input type="number" class="input input-sm m-shift" data-id="${v.id}" value="${v.default_pitch_shift || 0}" min="-12" max="12" /></td>
-      <td><button class="btn btn-secondary btn-sm m-save" data-id="${v.id}">Save</button></td>
+      <td class="btn-group">
+        <button class="btn btn-secondary btn-sm m-save" data-id="${v.id}">Save</button>
+        ${v.deletable ? `<button class="btn btn-danger btn-sm m-del" data-id="${v.id}" data-name="${v.name.replace(/"/g, "&quot;")}">Delete</button>` : `<span class="hint">External</span>`}
+      </td>
     </tr>`
     )
     .join("");
@@ -1334,12 +1604,114 @@ function renderModelsTable() {
       await loadVoices();
     });
   });
+
+  tbody.querySelectorAll(".m-del").forEach((b) => {
+    b.addEventListener("click", () => {
+      const id = b.dataset.id;
+      const vname = b.dataset.name;
+      askConfirm(
+        "Delete Voice Model",
+        `Permanently delete voice model folder '${vname}' (.nemo weights and any RVC inside that folder)?`,
+        async () => {
+          await api(`/api/voices/${encodeURIComponent(id)}`, { method: "DELETE" });
+          await Promise.all([loadVoices(), loadRvcModels(), loadTrainProjects()]);
+        },
+        true
+      );
+    });
+  });
+}
+
+function renderRvcModelsTable() {
+  const tbody = $("#rvc-models-tbody");
+  if (!tbody) return;
+  if (!state.rvcModels.length) {
+    tbody.innerHTML = `<tr><td colspan="3" class="muted center">No RVC models found.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = state.rvcModels
+    .map(
+      (m) => `
+    <tr>
+      <td>${m.name}</td>
+      <td>${m.size_mb} MB</td>
+      <td>${
+        m.deletable
+          ? `<button class="btn btn-danger btn-sm rvc-del" data-path="${m.path.replace(/"/g, "&quot;")}" data-name="${m.name.replace(/"/g, "&quot;")}">Delete</button>`
+          : `<span class="hint">External</span>`
+      }</td>
+    </tr>`
+    )
+    .join("");
+
+  tbody.querySelectorAll(".rvc-del").forEach((b) => {
+    b.addEventListener("click", () => {
+      const p = b.dataset.path;
+      const mname = b.dataset.name;
+      askConfirm(
+        "Delete RVC Model",
+        `Permanently delete RVC model '${mname}.pth' (and its matching FAISS .index)?`,
+        async () => {
+          await api(`/api/rvc/models?path=${encodeURIComponent(p)}`, { method: "DELETE" });
+          await Promise.all([loadRvcModels(), loadVoices()]);
+        },
+        true
+      );
+    });
+  });
+}
+
+function renderSessionsTable() {
+  const tbody = $("#sessions-tbody");
+  if (!tbody) return;
+  if (!state.trainProjects.length) {
+    tbody.innerHTML = `<tr><td colspan="3" class="muted center">No training sessions yet.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = state.trainProjects
+    .map(
+      (p) => `
+    <tr>
+      <td><strong>${p.project}</strong></td>
+      <td>${p.enabled_clips} clips (${p.total_minutes}m) · ${p.resume_info?.summary || "No ckpt"}</td>
+      <td class="btn-group">
+        <button class="btn btn-secondary btn-sm sess-load" data-name="${p.project.replace(/"/g, "&quot;")}">Load</button>
+        <button class="btn btn-danger btn-sm sess-del" data-name="${p.project.replace(/"/g, "&quot;")}">Delete</button>
+      </td>
+    </tr>`
+    )
+    .join("");
+
+  tbody.querySelectorAll(".sess-load").forEach((b) => {
+    b.addEventListener("click", async () => {
+      $("#train-project-name").value = b.dataset.name;
+      const t = $(`#main-tabs .tab[data-tab="train"]`);
+      if (t) t.click();
+      await loadTrainClips();
+    });
+  });
+
+  tbody.querySelectorAll(".sess-del").forEach((b) => {
+    b.addEventListener("click", () => {
+      const name = b.dataset.name;
+      askConfirm(
+        "Delete Training Session",
+        `Permanently delete training session '${name}' (raw audio, 48k slices, and RVC resume checkpoint)?`,
+        async () => {
+          await api(`/api/train/projects/${encodeURIComponent(name)}`, { method: "DELETE" });
+          if ($("#train-project-name").value.trim() === name) $("#train-project-name").value = "";
+          await loadTrainProjects();
+        },
+        true
+      );
+    });
+  });
 }
 
 // ---------------- Boot ----------------
 (async () => {
   initTheme();
   await initSystem();
-  await Promise.all([loadVoices(), loadRvcModels(), loadReferences(), loadHistory()]);
+  await Promise.all([loadVoices(), loadRvcModels(), loadReferences(), loadHistory(), loadTrainProjects()]);
   drawPianoRoll();
 })();

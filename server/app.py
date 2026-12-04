@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import zipfile
 from dataclasses import asdict
 from pathlib import Path
@@ -21,12 +22,15 @@ from talknet2.config import ROOT_DIR, AppConfig
 from talknet2.device import empty_cache, get_system_info, select_device
 from talknet2.pipeline import ControllableTalkNet2, SynthesisRequest
 from talknet2.rvc.inference import RVCSettings
+from talknet2.rvc.trainer import list_rvc_pretrains
 from talknet2.training.dataset_prep import DatasetClip, DatasetProject
 from talknet2.training.jobs import TrainingJobManager
 from talknet2.training.talknet_trainer import (
     PRESETS,
     TalkNetTrainConfig,
     auto_prepare_and_train,
+    get_project_resume_info,
+    resume_voice_training,
     train_voice_pipeline,
 )
 
@@ -91,6 +95,7 @@ def _system_payload(eng: ControllableTalkNet2) -> dict[str, Any]:
         "scales": list(SCALES.keys()),
         "keys": ["auto", *NOTE_NAMES],
         "presets": PRESETS,
+        "rvc_pretrains": list_rvc_pretrains(),
     }
 
 
@@ -187,9 +192,38 @@ async def api_import_voice(name: str = Form(...), file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.delete("/api/voices/{voice_id}")
+def api_delete_voice(voice_id: str):
+    eng = get_engine()
+    eng.invalidate_voice_cache(voice_id)
+    try:
+        removed = eng.models.delete_voice(voice_id)
+        return {"deleted": True, "path": removed}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.get("/api/rvc/models")
 def api_rvc_models():
     return {"models": get_engine().models.list_rvc_models()}
+
+
+@app.delete("/api/rvc/models")
+def api_delete_rvc_model(path: str = Query(...)):
+    eng = get_engine()
+    try:
+        removed = eng.models.delete_rvc_model(path)
+        return {"deleted": True, "path": removed}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/rvc/upload")
@@ -471,8 +505,43 @@ def api_batch(body: BatchRequest):
 
 
 @app.get("/api/history")
-def api_history(limit: int = Query(40, ge=1, le=200)):
-    return {"items": get_engine().list_history(limit=limit)}
+def api_history(limit: int = Query(100, ge=1, le=500), archived: bool = False):
+    return {"items": get_engine().list_history(limit=limit, archived=archived)}
+
+
+@app.post("/api/history/{item_id}/archive")
+def api_history_archive(item_id: str):
+    try:
+        item = get_engine().archive_history_item(item_id, restore=False)
+        return {"status": "archived", "item": item}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/history/{item_id}/unarchive")
+def api_history_unarchive(item_id: str):
+    try:
+        item = get_engine().archive_history_item(item_id, restore=True)
+        return {"status": "restored", "item": item}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.delete("/api/history/{item_id}")
+def api_history_delete(item_id: str, archived: bool = False):
+    ok = get_engine().delete_history_item(item_id, archived=archived)
+    if not ok:
+        raise HTTPException(status_code=404, detail="History item not found")
+    return {"deleted": True, "id": item_id}
+
+
+@app.get("/api/outputs/archived/{filename}")
+def api_get_archived_output(filename: str):
+    eng = get_engine()
+    p = Path(eng.config.archive_dir) / Path(filename).name
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Archived output file not found")
+    return FileResponse(str(p))
 
 
 @app.get("/api/outputs/{filename}")
@@ -522,10 +591,12 @@ def _get_project(name: str) -> DatasetProject:
 
 def _proj_stats(eng: ControllableTalkNet2, proj: DatasetProject) -> dict[str, Any]:
     info = eng.system_info()
-    return proj.get_stats(
+    stats = proj.get_stats(
         device_mem_gb=info.get("active_memory_gb"),
         is_shared_mem=bool(info.get("is_shared_memory", False)),
     )
+    stats["resume_info"] = get_project_resume_info(proj, Path(eng.config.models_dir))
+    return stats
 
 
 @app.get("/api/train/projects")
@@ -538,6 +609,23 @@ def api_list_projects():
         if d.is_dir():
             projs.append(_proj_stats(eng, DatasetProject(troot, d.name)))
     return {"projects": projs}
+
+
+@app.delete("/api/train/projects/{name}")
+def api_delete_project(name: str):
+    eng = get_engine()
+    proj = _get_project(name)
+    cur = _jobs.get()
+    if cur and cur.get("status") == "running" and cur.get("project") == proj.slug:
+        raise HTTPException(status_code=409, detail="Cannot delete training session while a job is actively running for it.")
+    troot = Path(eng.config.training_dir).resolve()
+    target = proj.root.resolve()
+    if not target.is_relative_to(troot) or target == troot:
+        raise HTTPException(status_code=403, detail="Invalid training session path.")
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Training session not found.")
+    shutil.rmtree(target)
+    return {"deleted": True, "project": proj.slug}
 
 
 @app.post("/api/train/projects/{name}/upload")
@@ -705,6 +793,8 @@ class StartTrainPayload(BaseModel):
     rvc_sample_rate: int = 48000
     rvc_epochs: int = 0
     rvc_batch_size: int = 0  # 0 = hardware-auto
+    rvc_pretrain: str = "titan"
+    resume: bool = False
     auto_stop: bool = True
     early_stop_patience: int = 0
     train_device: Optional[str] = None
@@ -724,6 +814,8 @@ def _build_train_cfg(body: StartTrainPayload) -> TalkNetTrainConfig:
         rvc_sample_rate=body.rvc_sample_rate,
         rvc_epochs=body.rvc_epochs,
         rvc_batch_size=body.rvc_batch_size,
+        rvc_pretrain=body.rvc_pretrain,
+        resume=body.resume,
         auto_stop=body.auto_stop,
         early_stop_patience=body.early_stop_patience,
         train_device=body.train_device,
@@ -770,6 +862,39 @@ def api_train_auto(name: str, body: StartTrainPayload):
 
     def run(cb, cancel_ev, stop_early_ev):
         res = auto_prepare_and_train(
+            project=proj,
+            voice_name=body.voice_name,
+            output_models_dir=Path(eng.config.models_dir),
+            model_manager=eng.models,
+            parser=eng.parser,
+            device=tdev,
+            cache_dir=Path(eng.config.cache_dir),
+            train_cfg=tcfg,
+            whisper_model=eng.config.whisper_model,
+            whisper_getter=eng.get_whisper,
+            progress_cb=cb,
+            cancel_event=cancel_ev,
+            stop_early_event=stop_early_ev,
+        )
+        eng.invalidate_voice_cache(proj.slug)
+        return res
+
+    try:
+        st = _jobs.start_job("train", proj.slug, run)
+        return {"job_id": st.job_id, "status": st.status}
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/api/train/projects/{name}/resume")
+def api_train_resume(name: str, body: StartTrainPayload):
+    eng = get_engine()
+    proj = _get_project(name)
+    tcfg = _build_train_cfg(body)
+    tdev = _resolved_train_device(eng, body.train_device)
+
+    def run(cb, cancel_ev, stop_early_ev):
+        res = resume_voice_training(
             project=proj,
             voice_name=body.voice_name,
             output_models_dir=Path(eng.config.models_dir),
