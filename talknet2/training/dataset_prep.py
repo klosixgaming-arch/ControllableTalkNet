@@ -32,6 +32,56 @@ class DatasetClip:
     enabled: bool = True
 
 
+_KNOWN_WHISPER_HALLUCINATIONS = {
+    "thank you.",
+    "thank you",
+    "thank you for watching.",
+    "thanks for watching.",
+    "thanks for watching",
+    "subtitles by",
+    "you",
+    "...",
+    "bye.",
+    "mbc",
+}
+
+
+def _is_hallucination_text(text: str, duration_sec: float = 0.0) -> bool:
+    """Detect Whisper hallucinations: boilerplate phrases, impossible char rate, or repetitive loops."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    if clean.lower() in _KNOWN_WHISPER_HALLUCINATIONS:
+        return True
+    if duration_sec > 0.0 and (len(clean) / max(float(duration_sec), 0.5)) > 38.0:
+        return True
+
+    words = re.findall(r"[a-z']+", clean.lower())
+    if len(words) >= 6:
+        run = 1
+        for i in range(1, len(words)):
+            if words[i] == words[i - 1]:
+                run += 1
+                if run >= 6:
+                    return True
+            else:
+                run = 1
+
+    if len(words) >= 12:
+        pair_run = 1
+        for i in range(2, len(words), 2):
+            if i + 1 < len(words) and words[i : i + 2] == words[i - 2 : i]:
+                pair_run += 1
+                if pair_run >= 5:
+                    return True
+            else:
+                pair_run = 1
+        if (len(set(words)) / float(len(words))) < 0.20:
+            return True
+
+    return False
+
+
 def _slice_by_energy_vad(
     audio: np.ndarray,
     sr: int,
@@ -263,8 +313,11 @@ class DatasetProject:
         bad_flags = {"empty_text", "hallucination", "too_short"}
         disabled_now = 0
         for c in clips:
-            c_flags = set(c.flags or [])
-            is_bad = bool(c_flags & bad_flags) or not c.text.strip()
+            c_flags = list(c.flags or [])
+            if _is_hallucination_text(c.text, c.duration_sec) and "hallucination" not in c_flags:
+                c_flags.append("hallucination")
+                c.flags = c_flags
+            is_bad = bool(set(c_flags) & bad_flags) or not c.text.strip()
             if c.align_score is not None and c.align_score < -5.0:
                 is_bad = True
             if is_bad and c.enabled:
@@ -410,18 +463,6 @@ class DatasetProject:
         if not clips:
             raise RuntimeError("No sliced clips found. Run Auto-Slice (Step 2) first.")
         total = max(len(clips), 1)
-        hallucinations = {
-            "thank you.",
-            "thank you",
-            "thank you for watching.",
-            "thanks for watching.",
-            "thanks for watching",
-            "subtitles by",
-            "you",
-            "...",
-            "bye.",
-            "mbc",
-        }
 
         for i, c in enumerate(clips):
             wav_p = self.wavs_22k / c.filename
@@ -436,7 +477,7 @@ class DatasetProject:
             if not c.text.strip():
                 flags.append("empty_text")
                 c.enabled = False
-            elif c.text.strip().lower() in hallucinations:
+            elif _is_hallucination_text(c.text, c.duration_sec):
                 flags.append("hallucination")
                 c.enabled = False
 

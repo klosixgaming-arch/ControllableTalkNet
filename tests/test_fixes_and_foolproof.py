@@ -537,3 +537,41 @@ def test_run_bat_auto_open_browser_helper(monkeypatch):
     assert opened == []
 
 
+def test_hallucination_loop_detection_and_small_dataset_talknet_training_rules(tmp_path: Path):
+    from talknet2.training.dataset_prep import DatasetClip, DatasetProject, _is_hallucination_text
+    from talknet2.training.talknet_trainer import PRESETS, _split_train_val
+
+    assert _is_hallucination_text("Uh-huh-huh-huh-huh-huh-huh-huh-huh", 3.5) is True
+    assert _is_hallucination_text("No, I don't hear none.", 2.18) is False
+    assert _is_hallucination_text("a" * 200, 2.0) is True
+
+    proj = DatasetProject(tmp_path / "training_runs", "clean_test")
+    proj.save_clips(
+        [
+            DatasetClip(id="clip_0001", filename="c1.wav", duration_sec=2.18, text="No, I don't hear none.", enabled=True, flags=[]),
+            DatasetClip(
+                id="clip_0002",
+                filename="c2.wav",
+                duration_sec=3.56,
+                text="Uh-huh-huh-huh-huh-huh-huh-huh-huh-huh-huh-huh-huh",
+                enabled=True,
+                flags=[],
+            ),
+        ]
+    )
+    res = proj.auto_clean_clips()
+    assert res["disabled_count"] == 1
+    after = {c.id: c for c in proj.load_clips()}
+    assert after["clip_0001"].enabled is True
+    assert after["clip_0002"].enabled is False
+    assert "hallucination" in (after["clip_0002"].flags or [])
+
+    tr68, val68 = _split_train_val([{"i": i} for i in range(68)])
+    assert len(tr68) == 68 and len(val68) == 0
+
+    tr200, val200 = _split_train_val([{"i": i} for i in range(200)])
+    assert len(tr200) == 176 and len(val200) == 24
+
+    assert PRESETS["standard"]["spect_epochs"] == 300
+
+

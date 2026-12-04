@@ -35,7 +35,7 @@ from talknet2.models.talknet import (
     save_talknet_nemo,
 )
 from talknet2.models.vocab import ArpabetTextParser
-from talknet2.training.dataset_prep import DatasetClip, DatasetProject
+from talknet2.training.dataset_prep import DatasetClip, DatasetProject, _is_hallucination_text
 
 
 @dataclass
@@ -64,7 +64,7 @@ PRESETS: dict[str, dict[str, int]] = {
     "quick": {
         "durs_epochs": 40,
         "pitch_epochs": 80,
-        "spect_epochs": 150,
+        "spect_epochs": 120,
         "rvc_epochs": 100,
         "patience": 25,
         "rvc_patience": 35,
@@ -72,7 +72,7 @@ PRESETS: dict[str, dict[str, int]] = {
     "standard": {
         "durs_epochs": 80,
         "pitch_epochs": 160,
-        "spect_epochs": 500,
+        "spect_epochs": 300,
         "rvc_epochs": 250,
         "patience": 60,
         "rvc_patience": 60,
@@ -80,7 +80,7 @@ PRESETS: dict[str, dict[str, int]] = {
     "best": {
         "durs_epochs": 120,
         "pitch_epochs": 250,
-        "spect_epochs": 1000,
+        "spect_epochs": 450,
         "rvc_epochs": 500,
         "patience": 100,
         "rvc_patience": 100,
@@ -321,8 +321,8 @@ def _find_nemo_file(folder: Optional[Path], *names: str) -> Optional[Path]:
 
 
 def _split_train_val(samples: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Hold out an evenly spaced validation slice (~12%, min 2, max 24) when dataset >= 8 clips."""
-    if len(samples) < 8:
+    """Hold out an evenly spaced validation slice (~12%, max 24) when dataset >= 150 clips."""
+    if len(samples) < 150:
         return samples, []
     n_val = max(2, min(24, int(round(len(samples) * 0.12))))
     step = max(1, len(samples) // n_val)
@@ -382,7 +382,7 @@ def _run_train_loop(
     eval_every: int = 5,
     freeze_bn: bool = False,
     stop_early_event: Optional[threading.Event] = None,
-    weight_decay: float = 1e-4,
+    weight_decay: float = 1e-6,
 ) -> bool:
     """Train model with optional val split, plateau LR schedule, early stopping, and best-checkpoint restore."""
     model.to(device)
@@ -390,10 +390,6 @@ def _run_train_loop(
         model.eval()
     else:
         model.train()
-        if len(dl.dataset) < 200:
-            for mod in model.modules():
-                if isinstance(mod, nn.BatchNorm1d):
-                    mod.momentum = 0.05
 
     if param_groups is not None:
         opt = torch.optim.AdamW(param_groups, lr=lr, weight_decay=weight_decay)
@@ -415,6 +411,7 @@ def _run_train_loop(
     best_loss = float("inf")
     best_epoch = 1
     best_sd: Optional[dict[str, torch.Tensor]] = None
+    ema_loss: Optional[float] = None
     stopped_early = False
 
     def _eval_validation() -> float:
@@ -493,13 +490,14 @@ def _run_train_loop(
                 best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         elif not has_val:
             sched.step()
-            if epochs >= 5 and n_b > 0 and (avg_loss < best_loss - 1e-4 or best_sd is None):
-                best_loss = avg_loss
+            ema_loss = avg_loss if ema_loss is None else (0.8 * ema_loss + 0.2 * avg_loss)
+            if epochs >= 5 and n_b > 0 and (ema_loss < best_loss - 1e-4 or best_sd is None):
+                best_loss = ema_loss
                 best_epoch = epoch
                 best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
         cur_lr = float(opt.param_groups[0]["lr"])
-        no_improve = max(0, epoch - best_epoch) if has_val else 0
+        no_improve = max(0, epoch - best_epoch) if (has_val or best_sd is not None) else 0
 
         if progress_cb:
             val_part = f" | val={val_loss:.4f}" if val_loss is not None else ""
@@ -517,17 +515,19 @@ def _run_train_loop(
                     "best_loss": round(best_loss, 5) if best_sd is not None else None,
                     "best_epoch": best_epoch if best_sd is not None else None,
                     "lr": cur_lr,
-                    "patience": no_improve if has_val else None,
-                    "max_patience": patience if (has_val and auto_stop) else None,
+                    "patience": no_improve if (has_val or best_sd is not None) else None,
+                    "max_patience": patience if (auto_stop and (has_val or epochs >= 40)) else None,
                 }
             )
 
-        if auto_stop and has_val and epoch >= min_epochs and no_improve >= patience:
+        min_stop_ep = min_epochs if has_val else max(min_epochs, int(epochs * 0.65))
+        if auto_stop and (has_val or epochs >= 40) and epoch >= min_stop_ep and no_improve >= patience:
             if progress_cb:
+                metric_lbl = f"val={best_loss:.4f}" if has_val else f"smooth_loss={best_loss:.4f}"
                 progress_cb(
                     {
                         "stage": stage_name,
-                        "message": f"{stage_name} converged! Best val={best_loss:.4f} at epoch {best_epoch}. Restoring best weights.",
+                        "message": f"{stage_name} converged! Best {metric_lbl} at epoch {best_epoch}. Restoring best weights.",
                     }
                 )
             break
@@ -707,7 +707,7 @@ def train_voice_pipeline(
     is_48k = int(train_cfg.talknet_sample_rate) >= 44100
     target_talknet_sr = 48000 if is_48k else 22050
     result_info["sample_rate"] = target_talknet_sr
-    use_bf16 = supports_bf16(dev)
+    use_bf16 = False  # FP32 keeps small-batch TalkNet BatchNorm and GaussianEmbedding exact
 
     # ------------------------------------------------------------------
     # PART 1: TalkNet / TalkNetSinger training (Native 48 kHz BigVGAN or 22.05 kHz Legacy)
@@ -725,11 +725,14 @@ def train_voice_pipeline(
         pe = PitchExtractor(dev, cache_dir, extra_dirs=model_manager.config.all_model_dirs())
 
         samples: list[dict[str, Any]] = []
-        voiced_f0_vals: list[np.ndarray] = []
+        skipped_halluc: list[str] = []
 
         for idx, c in enumerate(valid_clips):
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Training cancelled by user")
+            if _is_hallucination_text(c.text, c.duration_sec):
+                skipped_halluc.append(c.id)
+                continue
             wav_22_p = project.wavs_22k / c.filename
             wav_48_p = project.wavs_48k / c.filename
             if not wav_22_p.exists() and not wav_48_p.exists():
@@ -765,17 +768,57 @@ def train_voice_pipeline(
 
             f0 = f0_res.f0_voiced
             vf0 = f0[f0 >= 1e-5]
-            if vf0.size > 0:
-                voiced_f0_vals.append(vf0)
-            samples.append({"audio": wav_train, "tokens": toks, "durs": durs, "f0": f0})
+            samples.append(
+                {
+                    "audio": wav_train,
+                    "tokens": toks,
+                    "durs": durs,
+                    "f0": f0,
+                    "vf0": vf0,
+                    "clip_id": c.id,
+                    "med_f0": float(np.median(vf0)) if vf0.size >= 10 else 0.0,
+                }
+            )
             if (idx + 1) % max(1, len(valid_clips) // 10) == 0:
                 emit("talknet_prep", f"Extracted features {idx + 1}/{len(valid_clips)}", progress=(idx + 1) / len(valid_clips))
 
         del aligner, pe
         empty_cache(dev)
 
+        if skipped_halluc:
+            emit(
+                "talknet_prep",
+                f"Skipped {len(skipped_halluc)} Whisper hallucination/loop clip(s): {', '.join(skipped_halluc[:6])}",
+            )
+
         if not samples:
             raise RuntimeError("No clips aligned cleanly for TalkNet training.")
+
+        if len(samples) >= 8:
+            valid_meds = [s["med_f0"] for s in samples if s["med_f0"] > 0]
+            if len(valid_meds) >= 6:
+                spk_med = float(np.median(valid_meds))
+                filtered = [
+                    s
+                    for s in samples
+                    if s["med_f0"] <= 0 or (spk_med * 0.48 <= s["med_f0"] <= spk_med * 2.4)
+                ]
+                outlier_ids = [
+                    s["clip_id"]
+                    for s in samples
+                    if s["med_f0"] > 0 and not (spk_med * 0.48 <= s["med_f0"] <= spk_med * 2.4)
+                ]
+                if outlier_ids and len(filtered) >= 4:
+                    samples = filtered
+                    emit(
+                        "talknet_prep",
+                        f"Skipped {len(outlier_ids)} pitch-outlier clip(s) far from speaker median {spk_med:.0f} Hz: {', '.join(outlier_ids[:6])}",
+                    )
+
+        voiced_f0_vals = [s.pop("vf0") for s in samples if s["vf0"].size > 0]
+        for s in samples:
+            s.pop("clip_id", None)
+            s.pop("med_f0", None)
 
         all_vf0 = np.concatenate(voiced_f0_vals) if voiced_f0_vals else np.array([200.0], dtype=np.float32)
         f0_mean = float(np.mean(all_vf0))
@@ -787,8 +830,8 @@ def train_voice_pipeline(
         train_s, val_s = _split_train_val(samples)
         if orig_spect_epochs <= 0 and train_cfg.preset in ("standard", "best") and len(train_s) < 80:
             steps_per_ep = max(1, (len(train_s) + train_cfg.batch_size - 1) // train_cfg.batch_size)
-            target_steps = 4000 if train_cfg.preset == "standard" else 8000
-            cap_ep = 1000 if train_cfg.preset == "standard" else 1500
+            target_steps = 2500 if train_cfg.preset == "standard" else 3600
+            cap_ep = 350 if train_cfg.preset == "standard" else 500
             scaled_ep = (target_steps + steps_per_ep - 1) // steps_per_ep
             train_cfg.spect_epochs = min(cap_ep, max(train_cfg.spect_epochs, scaled_ep))
 
@@ -942,7 +985,7 @@ def train_voice_pipeline(
                 collate_fn=collate_mel,
             )
 
-        l1_w = 0.5 if is_48k else 0.0
+        l1_w = 0.5 if is_48k else 0.35
 
         def spect_step(m: TalkNetSpect, batch):
             true_mel, mel_len, text, text_len, durs, f0, _ = batch
@@ -978,11 +1021,7 @@ def train_voice_pipeline(
             param.requires_grad = True
         enc_params = [p for n, p in spect_model.named_parameters() if not n.startswith("proj.")]
         head_params = [p for n, p in spect_model.named_parameters() if n.startswith("proj.")]
-        spect_lr = (
-            min(2e-4, float(train_cfg.learning_rate))
-            if (loaded_exact and len(train_s) < 200)
-            else float(train_cfg.learning_rate)
-        )
+        spect_lr = float(train_cfg.learning_rate)
         param_groups = (
             [
                 {"params": enc_params, "lr": min(3e-4, float(train_cfg.learning_rate))},
