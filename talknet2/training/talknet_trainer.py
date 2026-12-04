@@ -50,6 +50,7 @@ class TalkNetTrainConfig:
     learning_rate: float = 5e-4
     min_learning_rate: float = 1e-5
     warmstart_voice_id: Optional[str] = None  # optional existing local voice to fine-tune from!
+    freeze_lower_blocks: int = 0  # freeze lower N Jasper blocks + phoneme embeddings from pretrain to preserve consonants
     rvc_sample_rate: int = 48000
     rvc_epochs: int = 0
     rvc_batch_size: int = 0  # 0 = auto-safe
@@ -381,15 +382,23 @@ def _run_train_loop(
     min_epochs: int = 20,
     eval_every: int = 5,
     freeze_bn: bool = False,
+    frozen_modules: Optional[list[nn.Module]] = None,
     stop_early_event: Optional[threading.Event] = None,
     weight_decay: float = 1e-6,
 ) -> bool:
     """Train model with optional val split, plateau LR schedule, early stopping, and best-checkpoint restore."""
     model.to(device)
-    if freeze_bn:
-        model.eval()
-    else:
-        model.train()
+
+    def _set_train_mode() -> None:
+        if freeze_bn:
+            model.eval()
+        else:
+            model.train()
+            if frozen_modules:
+                for fm in frozen_modules:
+                    fm.eval()
+
+    _set_train_mode()
 
     if param_groups is not None:
         opt = torch.optim.AdamW(param_groups, lr=lr, weight_decay=weight_decay)
@@ -425,7 +434,7 @@ def _run_train_loop(
                     v_tot += float(vloss.item())
                     v_n += 1
         if was_train and not freeze_bn:
-            model.train()
+            _set_train_mode()
         return v_tot / max(v_n, 1)
 
     for epoch in range(1, epochs + 1):
@@ -442,10 +451,7 @@ def _run_train_loop(
                 )
             break
 
-        if freeze_bn:
-            model.eval()
-        else:
-            model.train()
+        _set_train_mode()
 
         total_loss = 0.0
         n_b = 0
@@ -1021,20 +1027,46 @@ def train_voice_pipeline(
             if stopped and stop_early_event:
                 stop_early_event.clear()
 
-        # Stage 2: Full fine-tune with differential LR (protect pretrained phoneme backbone, faster head adaptation)
+        # Stage 2: Fine-tune (optionally freezing lower Jasper blocks + phoneme embeddings to protect consonants)
         for param in spect_model.parameters():
             param.requires_grad = True
-        enc_params = [p for n, p in spect_model.named_parameters() if not n.startswith("proj.")]
-        head_params = [p for n, p in spect_model.named_parameters() if n.startswith("proj.")]
+
+        n_enc = len(spect_model.model.encoder)
+        n_freeze = (
+            max(0, min(int(train_cfg.freeze_lower_blocks), n_enc - 1))
+            if (any_spect_pre is not None and int(train_cfg.freeze_lower_blocks) > 0)
+            else 0
+        )
+        frozen_mods: list[nn.Module] = []
+        if n_freeze > 0:
+            for p in spect_model.embed.parameters():
+                p.requires_grad = False
+            frozen_mods.append(spect_model.embed)
+            for bi in range(n_freeze):
+                blk = spect_model.model.encoder[bi]
+                for p in blk.parameters():
+                    p.requires_grad = False
+                frozen_mods.append(blk)
+            emit(
+                "talknet_freeze",
+                f"Freezing lower {n_freeze}/{n_enc} Jasper blocks + phoneme embeddings to keep pretrained consonant clarity.",
+            )
+
+        enc_params = [p for n, p in spect_model.named_parameters() if p.requires_grad and not n.startswith("proj.")]
+        head_params = [p for n, p in spect_model.named_parameters() if p.requires_grad and n.startswith("proj.")]
         spect_lr = float(train_cfg.learning_rate)
-        param_groups = (
-            [
-                {"params": enc_params, "lr": min(3e-4, float(train_cfg.learning_rate))},
+        if not loaded_exact:
+            param_groups = [
+                {"params": enc_params, "lr": min(3e-4, spect_lr)},
                 {"params": head_params, "lr": 1e-3},
             ]
-            if not loaded_exact
-            else None
-        )
+        elif n_freeze > 0:
+            param_groups = [
+                {"params": enc_params, "lr": min(3e-4, spect_lr)},
+                {"params": head_params, "lr": min(6e-4, spect_lr * 1.25)},
+            ]
+        else:
+            param_groups = None
 
         stopped = _run_train_loop(
             spect_model, dl_mel, finetune_epochs, spect_lr, train_cfg.min_learning_rate,
@@ -1045,7 +1077,9 @@ def train_voice_pipeline(
             patience=patience,
             min_epochs=min(30, max(1, finetune_epochs // 4)),
             eval_every=5,
+            frozen_modules=frozen_mods or None,
             stop_early_event=stop_early_event,
+            weight_decay=1e-3 if n_freeze > 0 else 1e-6,
         )
         if stopped and stop_early_event:
             stop_early_event.clear()

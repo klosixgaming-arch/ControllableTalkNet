@@ -641,4 +641,107 @@ def test_direct_rvc_toggle_skips_talknet_and_saves_history(tmp_path: Path, monke
     assert json.loads(meta_p.read_text(encoding="utf-8"))["settings"]["direct_rvc"] is True
 
 
+def test_hybrid_consonant_blend_and_frozen_talknet_training(monkeypatch):
+    import torch
+    import torch.nn as nn
+    from fastapi.testclient import TestClient
+    import server.app as sa
+    from talknet2.rvc.inference import RVCEngine, RVCSettings, _compute_consonant_blend_alpha
+    from talknet2.training.talknet_trainer import TalkNetTrainConfig, _run_train_loop
+
+    # 1. Config & payload defaults
+    rvc_s = RVCSettings(enabled=True, consonant_clarity=0.75, ref_blend=0.10)
+    assert rvc_s.consonant_clarity == 0.75 and rvc_s.ref_blend == 0.10
+    rvc_p = sa.RVCPayload(enabled=True, consonant_clarity=0.75, ref_blend=0.10)
+    assert rvc_p.consonant_clarity == 0.75 and rvc_p.ref_blend == 0.10
+
+    tcfg = TalkNetTrainConfig(freeze_lower_blocks=5)
+    assert tcfg.freeze_lower_blocks == 5
+    sp = sa.StartTrainPayload(voice_name="demo", freeze_lower_blocks=5)
+    assert sp.freeze_lower_blocks == 5
+
+    # 2. Alpha mask math: unvoiced -> consonant_clarity, voiced center -> ref_blend
+    f0_100 = np.concatenate([np.zeros(20), np.full(40, 220.0), np.zeros(20)]).astype(np.float32)
+    alpha = _compute_consonant_blend_alpha(f0_100, target_len_50=40, consonant_clarity=0.80, ref_blend=0.10)
+    assert alpha.shape == (40,)
+    assert float(alpha[2]) > 0.79
+    assert float(alpha[20]) < 0.11
+
+    # 3. End-to-end RVCEngine._convert_single feature blending check (mocked modules)
+    captured = {}
+
+    class _StubCV:
+        def extract_features(self, wav, sr, version="v2"):
+            # TalkNet wav is zeros -> zeros; ref wav is ones -> ones
+            val = 1.0 if float(np.mean(wav)) > 0.5 else 0.0
+            return torch.full((1, 40, 768), val, dtype=torch.float32)
+
+    class _StubRMVPE:
+        def infer_from_audio_16k(self, wav, thred=0.03):
+            return f0_100, None, None
+
+    class _StubPE:
+        def get_rmvpe(self):
+            return _StubRMVPE()
+
+    class _StubNetG:
+        def infer(self, feats, p_len, pitch, pitchf, sid):
+            captured["feats"] = feats.detach().cpu().numpy()
+            return torch.zeros((1, 1, 16000), dtype=torch.float32)
+
+    class _StubVM:
+        sr = 48000
+        version = "v2"
+        index = None
+        big_npy = None
+        net_g = _StubNetG()
+
+    eng = RVCEngine(device="cpu", pitch_extractor=_StubPE())
+    eng.contentvec = _StubCV()
+    audio_tn = np.zeros(12800, dtype=np.float32)
+    audio_ref = np.ones(12800, dtype=np.float32)
+    eng._convert_single(audio_tn, _StubVM(), rvc_s, locked_f0_hz=None, locked_f0_frame_rate=100.0, ref_16k=audio_ref)
+    blended = captured["feats"][0, :, 0]  # upsampled 2x -> len 80
+    assert float(blended[4]) > 0.70, f"Unvoiced consonant should use ref blend, got {blended[4]}"
+    assert float(blended[40]) < 0.15, f"Voiced vowel center should stay mostly TalkNet, got {blended[40]}"
+
+    # 4. Frozen modules stay in eval() during _run_train_loop while head stays trainable
+    class _ToyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.frozen_bn = nn.BatchNorm1d(4)
+            self.head = nn.Linear(4, 1)
+            self.seen_frozen_training: list[bool] = []
+
+        def forward(self, x):
+            self.seen_frozen_training.append(bool(self.frozen_bn.training))
+            return self.head(x).sum()
+
+    from torch.utils.data import DataLoader, TensorDataset
+
+    toy = _ToyModel()
+    for p in toy.frozen_bn.parameters():
+        p.requires_grad = False
+    dl = DataLoader(TensorDataset(torch.ones(2, 4)), batch_size=2)
+    _run_train_loop(
+        toy,
+        dl,
+        epochs=2,
+        lr=1e-3,
+        min_lr=1e-4,
+        device=torch.device("cpu"),
+        step_fn=lambda m, b: m(b[0]),
+        stage_name="Toy",
+        progress_cb=None,
+        cancel_event=None,
+        frozen_modules=[toy.frozen_bn],
+    )
+    assert toy.seen_frozen_training and all(not flg for flg in toy.seen_frozen_training)
+
+    # 5. UI markers
+    html = TestClient(sa.app).get("/").text
+    for marker in ("rng-rvc-cons", "rng-rvc-refblend", "train-freeze-blocks"):
+        assert marker in html, f"Missing UI marker: {marker}"
+
+
 

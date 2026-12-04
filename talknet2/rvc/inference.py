@@ -28,6 +28,39 @@ class RVCSettings:
     rms_mix_rate: float = 0.25  # 0.0 = pure input loudness envelope, 1.0 = pure RVC loudness
     f0_lock: bool = True  # Lock RVC NSF pitch directly to TalkNet's target/autotuned F0 contour!
     speaker_id: int = 0
+    consonant_clarity: float = 0.0  # 0..1: blend crisp Reference Audio ContentVec on unvoiced/consonant bursts
+    ref_blend: float = 0.0  # 0..1: blend Reference Audio ContentVec globally across voiced vowels too
+
+
+def _compute_consonant_blend_alpha(
+    ref_f0_100: np.ndarray,
+    target_len_50: int,
+    consonant_clarity: float,
+    ref_blend: float,
+) -> np.ndarray:
+    """Per-frame (50 Hz) reference blend weight: high on unvoiced consonants, ref_blend on voiced vowels."""
+    t_50 = max(1, int(target_len_50))
+    f0 = np.asarray(ref_f0_100, dtype=np.float32).reshape(-1)
+    if f0.size == 0:
+        voiced_50 = np.zeros(t_50, dtype=np.float32)
+    else:
+        x_src = np.linspace(0.0, 1.0, len(f0), dtype=np.float64)
+        x_dst = np.linspace(0.0, 1.0, t_50, dtype=np.float64)
+        voiced_50 = (np.interp(x_dst, x_src, (f0 > 1.0).astype(np.float64)) >= 0.5).astype(np.float32)
+
+    if t_50 >= 3:
+        p = np.pad(voiced_50, (1, 1), mode="edge")
+        # Erode voiced edges by 1 frame (20ms) so plosive release bursts get consonant rescue cleanly
+        eroded = np.minimum(voiced_50, np.minimum(p[:-2], p[2:]))
+        ep = np.pad(eroded, (1, 1), mode="edge")
+        voiced_smooth = 0.25 * ep[:-2] + 0.50 * ep[1:-1] + 0.25 * ep[2:]
+    else:
+        voiced_smooth = voiced_50
+
+    w_v = float(np.clip(ref_blend, 0.0, 1.0))
+    w_c = max(w_v, float(np.clip(consonant_clarity, 0.0, 1.0)))
+    alpha = w_c * (1.0 - voiced_smooth) + w_v * voiced_smooth
+    return np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
 
 def f0_to_coarse(f0_hz: np.ndarray, f0_min: float = 50.0, f0_max: float = 1100.0) -> np.ndarray:
@@ -197,11 +230,15 @@ class RVCEngine:
         settings: RVCSettings,
         locked_f0_hz: Optional[np.ndarray] = None,
         locked_f0_frame_rate: float = 22050.0 / 256.0,
+        ref_audio: Optional[np.ndarray] = None,
+        ref_sr: int = 22050,
     ) -> tuple[np.ndarray, int]:
         """
         Convert TalkNet (or arbitrary) audio through an RVC model.
         If `settings.f0_lock` is True and `locked_f0_hz` is provided, locks RVC pitch directly to the
         TalkNet/autotuned singing melody for artifact-free pitch accuracy!
+        If `ref_audio` is supplied and `consonant_clarity` or `ref_blend` > 0, blends clean Reference Audio
+        ContentVec features into RVC (principally on unvoiced consonants) while keeping TalkNet vowels/accent!
         """
         if not settings.model_path:
             raise ValueError("RVC enabled but no RVC model_path specified.")
@@ -210,12 +247,21 @@ class RVCEngine:
         audio_f = np.asarray(audio, dtype=np.float32)
         audio_16k = resample_audio(audio_f, sr, 16000) if sr != 16000 else audio_f
 
+        ref_16k: Optional[np.ndarray] = None
+        if ref_audio is not None and (float(settings.consonant_clarity) > 0.0 or float(settings.ref_blend) > 0.0):
+            r_f = np.asarray(ref_audio, dtype=np.float32)
+            ref_16k = resample_audio(r_f, int(ref_sr), 16000) if int(ref_sr) != 16000 else r_f.copy()
+            if len(ref_16k) < len(audio_16k):
+                ref_16k = np.pad(ref_16k, (0, len(audio_16k) - len(ref_16k)))
+            elif len(ref_16k) > len(audio_16k):
+                ref_16k = ref_16k[: len(audio_16k)]
+
         # Chunk long clips (>18s) cleanly with 0.5s crossfade so iGPUs/8GB cards never OOM
         chunk_sec = 18.0
         if len(audio_16k) > int(chunk_sec * 16000):
-            return self._convert_chunked(audio_16k, vm, settings, locked_f0_hz, locked_f0_frame_rate)
+            return self._convert_chunked(audio_16k, vm, settings, locked_f0_hz, locked_f0_frame_rate, ref_16k=ref_16k)
 
-        out = self._convert_single(audio_16k, vm, settings, locked_f0_hz, locked_f0_frame_rate)
+        out = self._convert_single(audio_16k, vm, settings, locked_f0_hz, locked_f0_frame_rate, ref_16k=ref_16k)
         out = _match_rms(audio_f, sr, out, vm.sr, settings.rms_mix_rate)
         return out, vm.sr
 
@@ -226,9 +272,28 @@ class RVCEngine:
         settings: RVCSettings,
         locked_f0_hz: Optional[np.ndarray],
         locked_f0_frame_rate: float,
+        ref_16k: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        # 1) ContentVec 50 Hz features -> upsample 2x to 100 Hz (10 ms RVC frame rate)
+        # 1) ContentVec 50 Hz features (+ optional crisp Reference Consonant Blending) -> upsample 2x to 100 Hz
         feats = self.contentvec.extract_features(audio_16k, 16000, version=vm.version)  # [1, T_50, D]
+        rmvpe = self.pitch_extractor.get_rmvpe()
+
+        if ref_16k is not None and (float(settings.consonant_clarity) > 0.0 or float(settings.ref_blend) > 0.0):
+            ref_feats = self.contentvec.extract_features(ref_16k, 16000, version=vm.version)
+            if ref_feats.shape[1] != feats.shape[1]:
+                ref_feats = F.interpolate(
+                    ref_feats.permute(0, 2, 1), size=feats.shape[1], mode="linear", align_corners=False
+                ).permute(0, 2, 1)
+            ref_f0_100, _, _ = rmvpe.infer_from_audio_16k(ref_16k, thred=0.03)
+            alpha_np = _compute_consonant_blend_alpha(
+                ref_f0_100,
+                feats.shape[1],
+                consonant_clarity=float(settings.consonant_clarity),
+                ref_blend=float(settings.ref_blend),
+            )
+            alpha_t = torch.from_numpy(alpha_np).to(device=feats.device, dtype=feats.dtype).view(1, -1, 1)
+            feats = feats * (1.0 - alpha_t) + ref_feats * alpha_t
+
         feats_orig = feats.clone()
 
         # 2) Optional FAISS index retrieval
@@ -248,7 +313,6 @@ class RVCEngine:
         t_len = feats.shape[1]
 
         # 3) Pitch extraction or Direct F0 Lock!
-        rmvpe = self.pitch_extractor.get_rmvpe()
         extracted_f0, _, _ = rmvpe.infer_from_audio_16k(audio_16k, thred=0.03)
 
         if settings.f0_lock and locked_f0_hz is not None and len(locked_f0_hz) >= 2:
@@ -305,6 +369,7 @@ class RVCEngine:
         settings: RVCSettings,
         locked_f0_hz: Optional[np.ndarray],
         locked_f0_frame_rate: float,
+        ref_16k: Optional[np.ndarray] = None,
     ) -> tuple[np.ndarray, int]:
         chunk_s = 16 * 16000
         overlap_s = int(0.4 * 16000)
@@ -317,12 +382,13 @@ class RVCEngine:
         while pos < n:
             end = min(pos + chunk_s, n)
             sub_wav = audio_16k[pos:end]
+            sub_ref = ref_16k[pos:end] if ref_16k is not None else None
             sub_f0 = None
             if locked_f0_hz is not None:
                 f0_start = int(round((pos / 16000.0) * locked_f0_frame_rate))
                 f0_end = int(round((end / 16000.0) * locked_f0_frame_rate))
                 sub_f0 = locked_f0_hz[f0_start:f0_end]
-            out_chunks.append(self._convert_single(sub_wav, vm, settings, sub_f0, locked_f0_frame_rate))
+            out_chunks.append(self._convert_single(sub_wav, vm, settings, sub_f0, locked_f0_frame_rate, ref_16k=sub_ref))
             if end >= n:
                 break
             pos += step_s

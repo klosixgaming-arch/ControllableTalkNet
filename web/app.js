@@ -667,16 +667,20 @@ function updateAutotunePreview() {
 
 // Wire sliders & autotune inputs
 [
-  ["#rng-shift", "#lbl-shift"],
-  ["#rng-at-strength", "#lbl-at-strength"],
-  ["#rng-at-speed", "#lbl-at-speed"],
-  ["#rng-at-vib", "#lbl-at-vib"],
-  ["#rng-rvc-idx", "#lbl-rvc-idx"],
-  ["#rng-rvc-prot", "#lbl-rvc-prot"],
-  ["#rng-rvc-key", "#lbl-rvc-key"],
-].forEach(([rng, lbl]) => {
-  $(rng).addEventListener("input", () => {
-    $(lbl).textContent = $(rng).value;
+  ["#rng-shift", "#lbl-shift", -1],
+  ["#rng-at-strength", "#lbl-at-strength", -1],
+  ["#rng-at-speed", "#lbl-at-speed", -1],
+  ["#rng-at-vib", "#lbl-at-vib", -1],
+  ["#rng-rvc-idx", "#lbl-rvc-idx", -1],
+  ["#rng-rvc-prot", "#lbl-rvc-prot", -1],
+  ["#rng-rvc-key", "#lbl-rvc-key", -1],
+  ["#rng-rvc-cons", "#lbl-rvc-cons", 2],
+  ["#rng-rvc-refblend", "#lbl-rvc-refblend", 2],
+].forEach(([rng, lbl, dec]) => {
+  const el = $(rng);
+  if (!el) return;
+  el.addEventListener("input", () => {
+    $(lbl).textContent = dec > 0 ? parseFloat(el.value).toFixed(dec) : el.value;
     if (rng.startsWith("#rng-at") || rng === "#rng-shift") updateAutotunePreview();
   });
 });
@@ -730,6 +734,8 @@ async function doGenerate() {
         index_rate: parseFloat($("#rng-rvc-idx").value),
         protect: parseFloat($("#rng-rvc-prot").value),
         f0_lock: $("#chk-rvc-f0lock").checked,
+        consonant_clarity: parseFloat($("#rng-rvc-cons")?.value || "0"),
+        ref_blend: parseFloat($("#rng-rvc-refblend")?.value || "0"),
       },
       output_format: $("#out-format").value,
       output_sample_rate: $("#out-sr").value ? parseInt($("#out-sr").value, 10) : null,
@@ -867,6 +873,16 @@ function renderHistoryList() {
       if (s.rvc) {
         $("#chk-rvc").checked = !!s.rvc.enabled;
         $("#chk-rvc-f0lock").checked = s.rvc.f0_lock !== false;
+        if ($("#rng-rvc-cons")) {
+          const cc = Number(s.rvc.consonant_clarity || 0);
+          $("#rng-rvc-cons").value = cc;
+          if ($("#lbl-rvc-cons")) $("#lbl-rvc-cons").textContent = cc.toFixed(2);
+        }
+        if ($("#rng-rvc-refblend")) {
+          const rb = Number(s.rvc.ref_blend || 0);
+          $("#rng-rvc-refblend").value = rb;
+          if ($("#lbl-rvc-refblend")) $("#lbl-rvc-refblend").textContent = rb.toFixed(2);
+        }
       }
       const synthTab = $(`#main-tabs .tab[data-tab="synth"]`);
       if (synthTab) synthTab.click();
@@ -1228,6 +1244,7 @@ function buildTrainRequestBody(name) {
     preset: $("#train-preset").value,
     talknet_sample_rate: parseInt($("#train-talknet-sr").value || "22050", 10),
     warmstart_voice_id: $("#train-warmstart").value || null,
+    freeze_lower_blocks: parseInt($("#train-freeze-blocks")?.value || "0", 10),
     spect_epochs: parseInt($("#train-spect-epochs")?.value || "0", 10),
     rvc_epochs: parseInt($("#train-rvc-epochs")?.value || "0", 10),
     early_stop_patience: parseInt($("#train-patience")?.value || "0", 10),

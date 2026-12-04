@@ -606,6 +606,7 @@ class ControllableTalkNet2:
         f0_target_np: np.ndarray
 
         # 3) Generate spectrogram (DRA vs Reference Audio Transfer)
+        ref_audio_for_rvc: Optional[np.ndarray] = None
         with torch.inference_mode():
             if req.disable_reference:
                 t0 = time.perf_counter()
@@ -631,6 +632,7 @@ class ControllableTalkNet2:
 
                 t0 = time.perf_counter()
                 audio_22k, _ = load_audio(req.reference_audio_path, target_sr=22050, mono=True)
+                ref_audio_for_rvc = audio_22k
                 ahash_22k = hash_audio_array(audio_22k, 22050)
                 durs_22k, align_score = self._get_cached_durations(audio_22k, ahash_22k, token_ids)
 
@@ -778,6 +780,8 @@ class ControllableTalkNet2:
                 rvc_settings,
                 locked_f0_hz=f0_target_np if (rvc_settings.f0_lock and not req.disable_reference) else None,
                 locked_f0_frame_rate=voice_fps,
+                ref_audio=ref_audio_for_rvc,
+                ref_sr=22050,
             )
             timings["rvc"] = round((time.perf_counter() - t0) * 1000.0, 1)
         elif not is_48k and req.use_superres and sr_mode != "off":

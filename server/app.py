@@ -407,6 +407,8 @@ class RVCPayload(BaseModel):
     protect: float = 0.33
     rms_mix_rate: float = 0.25
     f0_lock: bool = True
+    consonant_clarity: float = 0.0
+    ref_blend: float = 0.0
 
 
 class SynthesizePayload(BaseModel):
@@ -811,6 +813,7 @@ class StartTrainPayload(BaseModel):
     batch_size: int = 0  # 0 = hardware-auto
     learning_rate: float = 5e-4
     warmstart_voice_id: Optional[str] = None
+    freeze_lower_blocks: int = 0
     rvc_sample_rate: int = 48000
     rvc_epochs: int = 0
     rvc_batch_size: int = 0  # 0 = hardware-auto
@@ -832,6 +835,7 @@ def _build_train_cfg(body: StartTrainPayload) -> TalkNetTrainConfig:
         batch_size=body.batch_size,
         learning_rate=body.learning_rate,
         warmstart_voice_id=body.warmstart_voice_id,
+        freeze_lower_blocks=body.freeze_lower_blocks,
         rvc_sample_rate=body.rvc_sample_rate,
         rvc_epochs=body.rvc_epochs,
         rvc_batch_size=body.rvc_batch_size,

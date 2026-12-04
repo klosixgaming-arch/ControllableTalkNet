@@ -214,6 +214,14 @@
                   <span class="slider-head"><span>RVC Semitone Offset</span><b id="lbl-rvc-key">0</b></span>
                   <input type="range" id="rng-rvc-key" min="-12" max="12" step="1" value="0" />
                 </label>
+                <label class="slider-field" title="Blends crisp Reference Audio consonants (unvoiced bursts) into RVC while keeping TalkNet accent on vowels.">
+                  <span class="slider-head"><span>Consonant Clarity (Ref Rescue)</span><b id="lbl-rvc-cons">0.70</b></span>
+                  <input type="range" id="rng-rvc-cons" min="0" max="1" step="0.05" value="0.7" />
+                </label>
+                <label class="slider-field" title="0.00 = 100% TalkNet accent/vowels, 1.00 = pure Reference Audio pronunciation.">
+                  <span class="slider-head"><span>Ref Accent Blend</span><b id="lbl-rvc-refblend">0.00</b></span>
+                  <input type="range" id="rng-rvc-refblend" min="0" max="1" step="0.05" value="0" />
+                </label>
               </div>
               <label class="check" title="Feeds TalkNet/autotuned melody F0 directly into RVC NSF vocoder for zero-drift singing pitch!">
                 <input type="checkbox" id="chk-rvc-f0lock" checked /> Direct F0 Lock (Best for Singing)
@@ -420,6 +428,15 @@
               <label>Warm-Start TalkNet From
                 <select id="train-warmstart" class="input">
                   <option value="">Auto (Pretrained / First Local Voice)</option>
+                </select>
+              </label>
+              <label title="Freezes bottom phoneme/consonant Jasper blocks from pretrained studio TalkNet while adapting upper style/vowel blocks to small datasets.">
+                Preserve Studio Consonants
+                <select id="train-freeze-blocks" class="input">
+                  <option value="0" selected>Off (Train All 11 Blocks)</option>
+                  <option value="3">Freeze Lower 3 Blocks (Light Protection)</option>
+                  <option value="5">Freeze Lower 5 Blocks (Best for &lt;10 min Audio)</option>
+                  <option value="6">Freeze Lower 6 Blocks (Strongest Consonant Lock)</option>
                 </select>
               </label>
               <label title="0 uses your Quality Preset ceiling automatically.">
