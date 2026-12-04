@@ -518,3 +518,22 @@ def test_talknet_22k_default_ref_transcript_memory_and_rvc_smooth_label(tmp_path
     assert 'out_voice_dir.glob("*.pth")' in tn_trainer_src
 
 
+def test_run_bat_auto_open_browser_helper(monkeypatch):
+    import threading
+    import webbrowser
+    import server.app as sa
+
+    run_bat = (Path(__file__).resolve().parent.parent / "run.bat").read_text(encoding="utf-8")
+    assert "--open-browser" in run_bat
+
+    assert sa._browser_url("0.0.0.0", 8050) == "http://127.0.0.1:8050"
+    assert sa._browser_url("127.0.0.1", 9000) == "http://127.0.0.1:9000"
+
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url))
+    stop_ev = threading.Event()
+    stop_ev.set()
+    sa._open_browser_when_ready("127.0.0.1", 8050, stop_ev, timeout_sec=1.0)
+    assert opened == []
+
+

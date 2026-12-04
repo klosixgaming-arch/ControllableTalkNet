@@ -11,7 +11,7 @@ if not exist ".venv\Scripts\python.exe" (
         exit /b 1
     )
 )
-".venv\Scripts\python.exe" controllable_talknet.py %*
+".venv\Scripts\python.exe" controllable_talknet.py --open-browser %*
 set "EXIT_CODE=%ERRORLEVEL%"
 if not "%EXIT_CODE%"=="0" (
     echo.

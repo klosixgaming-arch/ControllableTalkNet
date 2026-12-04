@@ -953,8 +953,39 @@ def api_train_cancel(job_id: Optional[str] = None):
     return {"cancelled": _jobs.cancel(job_id)}
 
 
+def _browser_url(host: str, port: int) -> str:
+    """Resolve bind host to a browser-clickable local URL."""
+    clean_host = (host or "").strip()
+    connect_host = "127.0.0.1" if clean_host in ("", "0.0.0.0", "::") else clean_host
+    return f"http://{connect_host}:{int(port)}"
+
+
+def _open_browser_when_ready(host: str, port: int, stop_event, timeout_sec: float = 20.0) -> None:
+    """Poll until the HTTP server accepts TCP connections, then open the default browser once."""
+    import socket
+    import time
+    import webbrowser
+
+    if stop_event.is_set():
+        return
+    clean_host = (host or "").strip()
+    connect_host = "127.0.0.1" if clean_host in ("", "0.0.0.0", "::") else clean_host
+    deadline = time.monotonic() + float(timeout_sec)
+    url = _browser_url(host, port)
+    while not stop_event.is_set() and time.monotonic() < deadline:
+        try:
+            with socket.create_connection((connect_host, int(port)), timeout=0.4):
+                if not stop_event.is_set():
+                    webbrowser.open(url)
+                return
+        except OSError:
+            if stop_event.wait(0.25):
+                return
+
+
 def main():
     import argparse
+    import threading
     import uvicorn
 
     cfg = AppConfig.load()
@@ -962,6 +993,8 @@ def main():
     ap.add_argument("--host", default=cfg.host)
     ap.add_argument("--port", type=int, default=cfg.port)
     ap.add_argument("--device", default=None, help="auto | xpu | cuda | cuda:0 | mps | cpu")
+    ap.add_argument("--open-browser", action="store_true", help="Open Web Studio in the default browser once ready")
+    ap.add_argument("--no-browser", action="store_true", help="Do not automatically open a browser window")
     args = ap.parse_args()
 
     if args.device:
@@ -978,7 +1011,18 @@ def main():
             print(f" [!] {w}")
     print("=" * 64)
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    stop_browser_ev = threading.Event()
+    if args.open_browser and not args.no_browser:
+        threading.Thread(
+            target=_open_browser_when_ready,
+            args=(args.host, args.port, stop_browser_ev),
+            daemon=True,
+        ).start()
+
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    finally:
+        stop_browser_ev.set()
 
 
 if __name__ == "__main__":
