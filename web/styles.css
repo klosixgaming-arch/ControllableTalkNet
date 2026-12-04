@@ -171,6 +171,8 @@ input[type="range"] { width: 100%; accent-color: var(--accent-2); }
 .badge-sing { color: #f472b6; border-color: rgba(244, 114, 182, 0.4); }
 .badge-rvc { color: #22d3ee; border-color: rgba(34, 211, 238, 0.4); }
 .badge-dra { color: #4ade80; border-color: rgba(74, 222, 128, 0.4); }
+.badge-48k { color: #38bdf8; border-color: rgba(56, 189, 248, 0.5); background: rgba(56, 189, 248, 0.09); }
+.badge-22k { color: #94a3b8; border-color: rgba(148, 163, 184, 0.35); }
 .badge-flag { color: #fbbf24; border-color: rgba(251, 191, 36, 0.4); }
 
 .pill {

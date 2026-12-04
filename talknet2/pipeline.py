@@ -27,8 +27,10 @@ from talknet2.audio.pitch import PitchExtractor, PitchResult
 from talknet2.config import ROOT_DIR, AppConfig
 from talknet2.device import empty_cache, get_system_info, select_device
 from talknet2.model_manager import ModelManager, VoiceModelInfo
-from talknet2.models.aligner import QuartzNetAligner, load_aligner
+from talknet2.models.aligner import QuartzNetAligner, load_aligner, rescale_durations
+from talknet2.models.bigvgan import BigVGAN48kVocoder
 from talknet2.models.hifigan import HiFiGANVocoder
+from talknet2.models.novasr import NovaSRUpsampler
 from talknet2.models.onnx_runtime import OnnxVocoderSession, export_hifigan_to_onnx
 from talknet2.models.talknet import TalkNetDurs, TalkNetPitch, TalkNetSinger, TalkNetSpect, load_talknet_nemo
 from talknet2.models.vocab import ArpabetTextParser
@@ -37,14 +39,40 @@ from talknet2.rvc.inference import RVCEngine, RVCSettings
 from talknet2.whisper_asr import WhisperTranscriber
 
 
+def _resample_f0_contour(f0: np.ndarray, target_len: int) -> np.ndarray:
+    """Resample an F0 contour smoothly across frame rates (e.g. 86.13 fps <-> 100.0 fps) without zeroing glides."""
+    arr = np.asarray(f0, dtype=np.float32).reshape(-1)
+    if target_len <= 0:
+        return np.zeros(0, dtype=np.float32)
+    if arr.size == 0:
+        return np.zeros(target_len, dtype=np.float32)
+    if len(arr) == target_len:
+        return arr.copy()
+    if len(arr) == 1:
+        return np.full(target_len, float(arr[0]), dtype=np.float32)
+
+    x_src = np.linspace(0.0, 1.0, len(arr), dtype=np.float64)
+    x_dst = np.linspace(0.0, 1.0, target_len, dtype=np.float64)
+    voiced_dst = np.interp(x_dst, x_src, (arr > 1e-3).astype(np.float64)) >= 0.5
+    nz = np.where(arr > 1e-3)[0]
+    if len(nz) >= 2:
+        f0_fill = np.interp(np.arange(len(arr)), nz, arr[nz])
+        out = np.interp(x_dst, x_src, f0_fill).astype(np.float32)
+        return np.where(voiced_dst, out, 0.0).astype(np.float32)
+    if len(nz) == 1:
+        return np.where(voiced_dst, float(arr[nz[0]]), 0.0).astype(np.float32)
+    return np.zeros(target_len, dtype=np.float32)
+
+
 @dataclass
 class LoadedVoiceBundle:
     info: VoiceModelInfo
     spect: TalkNetSpect
     durs: Optional[TalkNetDurs]
     pitch: Optional[TalkNetPitch]
-    vocoder: Optional[HiFiGANVocoder]
+    vocoder: Optional[HiFiGANVocoder] = None
     onnx_vocoder: Optional[OnnxVocoderSession] = None
+    bigvgan_vocoder: Optional[BigVGAN48kVocoder] = None
 
 
 @dataclass
@@ -57,9 +85,11 @@ class SynthesisRequest:
     speed: float = 1.0  # applies to dra mode or duration scaling
     pitch_extractor: str = "rmvpe"  # rmvpe | fcpe | torchcrepe | legacy
     custom_f0_hz: Optional[list[float]] = None  # optional F0 edited in the Piano Roll UI
+    custom_f0_frame_rate: Optional[float] = None
     autotune: AutotuneSettings = field(default_factory=AutotuneSettings)
-    use_srec: bool = False  # GPU/XPU VQGAN metallic-noise reduction
-    use_superres: bool = True  # 32kHz HiFi-GAN super-res (auto-skipped if RVC is enabled unless forced)
+    use_srec: bool = False  # GPU/XPU VQGAN metallic-noise reduction (22.05 kHz voices)
+    use_superres: bool = True  # super-res when RVC is off and voice is 22.05 kHz
+    superres_mode: str = "hifisr"  # hifisr (32kHz) | novasr (48kHz) | off
     denoise_strength: float = 35.0
     normalize_output: bool = True
     rvc: RVCSettings = field(default_factory=RVCSettings)
@@ -80,10 +110,12 @@ class SynthesisResult:
     f0_used_hz: list[float]
     output_path: str
     used_rvc: bool
+    native_sample_rate: int = 22050
+    frame_rate_hz: float = 22050.0 / 256.0
 
 
 class ControllableTalkNet2:
-    """Thread-safe, fast, cross-vendor ControllableTalkNet 2.0 runtime engine."""
+    """Thread-safe, fast, cross-vendor ControllableTalkNet 2.0 runtime engine (22.05 kHz + Native 48 kHz)."""
 
     def __init__(self, config: Optional[AppConfig] = None):
         self.config = config or AppConfig.load()
@@ -96,6 +128,8 @@ class ControllableTalkNet2:
         self._pitch_extractor: Optional[PitchExtractor] = None
         self._sr_vocoder: Optional[HiFiGANVocoder] = None
         self._rec_vocoder: Optional[HiFiGANVocoder] = None
+        self._bigvgan_48k: Optional[BigVGAN48kVocoder] = None
+        self._novasr: Optional[NovaSRUpsampler] = None
         self._srec: Optional[SpectrogramReconstructor] = None
         self._rvc_engine: Optional[RVCEngine] = None
         self._whisper: Optional[WhisperTranscriber] = None
@@ -152,6 +186,18 @@ class ControllableTalkNet2:
                 self._sr_vocoder = HiFiGANVocoder(sr_path, "config_32k", self.device)
             return self._sr_vocoder
 
+    def _get_bigvgan_48k(self) -> BigVGAN48kVocoder:
+        with self._lock:
+            if self._bigvgan_48k is None:
+                self._bigvgan_48k = BigVGAN48kVocoder(device=self.device, cache_dir=self.config.cache_dir)
+            return self._bigvgan_48k
+
+    def _get_novasr(self) -> NovaSRUpsampler:
+        with self._lock:
+            if self._novasr is None:
+                self._novasr = NovaSRUpsampler(device=self.device, cache_dir=self.config.cache_dir)
+            return self._novasr
+
     def _get_srec_stack(self) -> tuple[SpectrogramReconstructor, HiFiGANVocoder]:
         with self._lock:
             if self._srec is None:
@@ -189,21 +235,29 @@ class ControllableTalkNet2:
             if isinstance(durs_m, TalkNetDurs) and isinstance(pitch_m, TalkNetPitch):
                 spect.attach_predictors(durs_m, pitch_m)
 
-            voc_p = vdir / "hifiganmodel"
-            if not voc_p.exists():
-                # Fallback to shared universal HiFi-GAN if voice skipped HiFi-GAN training (e.g. RVC-rendered voice)
-                voc_p = self.models.ensure_shared_asset("hifigan_universal_g")
-
-            conf_p = vdir / "config.json"
-            voc = HiFiGANVocoder(voc_p, conf_p if conf_p.exists() else "config_v1", self.device)
-
+            voc: Optional[HiFiGANVocoder] = None
             onnx_voc: Optional[OnnxVocoderSession] = None
-            if self.config.use_onnx_inference:
-                try:
-                    onnx_p = export_hifigan_to_onnx(voc.generator, voc_p, Path(self.config.cache_dir))
-                    onnx_voc = OnnxVocoderSession(onnx_p, device_hint=self.config.device)
-                except Exception:
-                    onnx_voc = None
+            bigvgan_voc: Optional[BigVGAN48kVocoder] = None
+
+            if spect.is_48k:
+                info.sample_rate = spect.sample_rate
+                info.vocoder_type = "bigvgan_48k"
+                bigvgan_voc = self._get_bigvgan_48k()
+            else:
+                voc_p = vdir / "hifiganmodel"
+                if not voc_p.exists():
+                    # Fallback to shared universal HiFi-GAN if voice skipped HiFi-GAN training (e.g. RVC-rendered voice)
+                    voc_p = self.models.ensure_shared_asset("hifigan_universal_g")
+
+                conf_p = vdir / "config.json"
+                voc = HiFiGANVocoder(voc_p, conf_p if conf_p.exists() else "config_v1", self.device)
+
+                if self.config.use_onnx_inference:
+                    try:
+                        onnx_p = export_hifigan_to_onnx(voc.generator, voc_p, Path(self.config.cache_dir))
+                        onnx_voc = OnnxVocoderSession(onnx_p, device_hint=self.config.device)
+                    except Exception:
+                        onnx_voc = None
 
             bundle = LoadedVoiceBundle(
                 info=info,
@@ -212,6 +266,7 @@ class ControllableTalkNet2:
                 pitch=pitch_m if isinstance(pitch_m, TalkNetPitch) else None,
                 vocoder=voc,
                 onnx_vocoder=onnx_voc,
+                bigvgan_vocoder=bigvgan_voc,
             )
 
             # Evict oldest if LRU full
@@ -226,26 +281,42 @@ class ControllableTalkNet2:
         self,
         audio_path: str | Path,
         pitch_extractor: str = "rmvpe",
+        voice_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Extract cached F0 contour, detected musical key/scale, and waveform metadata for the UI Piano Roll."""
         t0 = time.perf_counter()
-        audio_22k, _ = load_audio(audio_path, target_sr=22050, mono=True)
-        ahash = hash_audio_array(audio_22k, 22050)
-        cache_key = f"{ahash}|{pitch_extractor}"
+        target_sr = 22050
+        hop_length = 256
+        if voice_id:
+            v = self.models.get_voice(voice_id)
+            if v is not None and v.sample_rate >= 44100:
+                target_sr = 48000
+                hop_length = 480
+
+        audio_ref, _ = load_audio(audio_path, target_sr=target_sr, mono=True)
+        ahash = hash_audio_array(audio_ref, target_sr)
+        cache_key = f"{ahash}|{pitch_extractor}|{target_sr}|{hop_length}"
 
         if cache_key in self._pitch_cache:
             self._pitch_cache.move_to_end(cache_key)
             pitch_res = self._pitch_cache[cache_key]
         else:
-            pitch_res = self.get_pitch_extractor().extract_talknet_f0(audio_22k, method=pitch_extractor)
+            target_frames = max(1, len(audio_ref) // hop_length) if target_sr >= 44100 else None
+            pitch_res = self.get_pitch_extractor().extract_talknet_f0(
+                audio_ref,
+                method=pitch_extractor,
+                hop_length=hop_length,
+                sr=target_sr,
+                target_frames=target_frames,
+            )
             self._pitch_cache[cache_key] = pitch_res
             while len(self._pitch_cache) > 32:
                 self._pitch_cache.popitem(last=False)
 
-        det_key, det_scale = detect_key_and_scale(pitch_res.f0_voiced)
+        det_key, det_scale = detect_key_and_scale(pitch_res.f0_voiced, frame_rate_hz=pitch_res.frame_rate_hz)
         return {
             "audio_hash": ahash,
-            "duration_sec": round(len(audio_22k) / 22050.0, 3),
+            "duration_sec": round(len(audio_ref) / float(target_sr), 3),
             "frame_rate_hz": pitch_res.frame_rate_hz,
             "f0_hz": pitch_res.f0_voiced.tolist(),
             "f0_raw_hz": pitch_res.f0_raw.tolist(),
@@ -268,9 +339,13 @@ class ControllableTalkNet2:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
 
-    def debug_pitch_wav(self, f0_hz: list[float] | np.ndarray) -> bytes:
-        wav = synthesize_f0_preview(np.asarray(f0_hz, dtype=np.float32), sr=22050, hop_length=256)
-        data, _ = save_audio_bytes(wav, 22050, fmt="wav")
+    def debug_pitch_wav(
+        self, f0_hz: list[float] | np.ndarray, frame_rate_hz: float = 22050.0 / 256.0
+    ) -> bytes:
+        sr = 48000 if frame_rate_hz > 95.0 else 22050
+        hop = int(round(float(sr) / max(float(frame_rate_hz), 1.0)))
+        wav = synthesize_f0_preview(np.asarray(f0_hz, dtype=np.float32), sr=sr, hop_length=hop)
+        data, _ = save_audio_bytes(wav, sr, fmt="wav")
         return data
 
     def _get_cached_durations(self, audio_22k: np.ndarray, ahash: str, token_ids: list[int]) -> tuple[np.ndarray, float]:
@@ -297,6 +372,11 @@ class ControllableTalkNet2:
         t0 = time.perf_counter()
         bundle = self.load_voice(req.voice_id)
         timings["load_voice"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        is_48k = bundle.spect.is_48k
+        voice_sr = bundle.spect.sample_rate
+        voice_hop = bundle.spect.hop_length
+        voice_fps = bundle.spect.frame_rate_hz
 
         # 2) Tokenize transcript
         t0 = time.perf_counter()
@@ -328,20 +408,52 @@ class ControllableTalkNet2:
 
                 t0 = time.perf_counter()
                 audio_22k, _ = load_audio(req.reference_audio_path, target_sr=22050, mono=True)
-                ahash = hash_audio_array(audio_22k, 22050)
-                durs_np, align_score = self._get_cached_durations(audio_22k, ahash, token_ids)
+                ahash_22k = hash_audio_array(audio_22k, 22050)
+                durs_22k, align_score = self._get_cached_durations(audio_22k, ahash_22k, token_ids)
+
+                if is_48k:
+                    audio_48k, _ = load_audio(req.reference_audio_path, target_sr=48000, mono=True)
+                    target_frames = max(1, len(audio_48k) // voice_hop)
+                    durs_np = rescale_durations(durs_22k, target_frames)
+                else:
+                    audio_48k = None
+                    durs_np = durs_22k
+                    target_frames = int(durs_np.sum())
                 timings["align"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
                 t0 = time.perf_counter()
                 if req.custom_f0_hz is not None and len(req.custom_f0_hz) > 0:
                     f0_np = np.asarray(req.custom_f0_hz, dtype=np.float32)
+                    if is_48k or (
+                        req.custom_f0_frame_rate is not None
+                        and abs(float(req.custom_f0_frame_rate) - voice_fps) > 1.0
+                    ) or abs(len(f0_np) - target_frames) > 4:
+                        f0_np = _resample_f0_contour(f0_np, target_frames)
                 else:
-                    cache_key = f"{ahash}|{req.pitch_extractor}"
-                    if cache_key in self._pitch_cache:
-                        pitch_res = self._pitch_cache[cache_key]
+                    if is_48k:
+                        assert audio_48k is not None
+                        ahash_pitch = hash_audio_array(audio_48k, 48000)
+                        cache_key = f"{ahash_pitch}|{req.pitch_extractor}|48000|{voice_hop}"
+                        if cache_key in self._pitch_cache:
+                            pitch_res = self._pitch_cache[cache_key]
+                        else:
+                            pitch_res = self.get_pitch_extractor().extract_talknet_f0(
+                                audio_48k,
+                                method=req.pitch_extractor,
+                                hop_length=voice_hop,
+                                sr=48000,
+                                target_frames=target_frames,
+                            )
+                            self._pitch_cache[cache_key] = pitch_res
                     else:
-                        pitch_res = self.get_pitch_extractor().extract_talknet_f0(audio_22k, method=req.pitch_extractor)
-                        self._pitch_cache[cache_key] = pitch_res
+                        cache_key = f"{ahash_22k}|{req.pitch_extractor}|22050|256"
+                        if cache_key in self._pitch_cache:
+                            pitch_res = self._pitch_cache[cache_key]
+                        else:
+                            pitch_res = self.get_pitch_extractor().extract_talknet_f0(
+                                audio_22k, method=req.pitch_extractor
+                            )
+                            self._pitch_cache[cache_key] = pitch_res
                     f0_np = pitch_res.f0_voiced.copy()
                 timings["pitch"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
@@ -353,10 +465,10 @@ class ControllableTalkNet2:
                 # Pre-synthesis singing autotune (zero vocoder artifacts!)
                 t0 = time.perf_counter()
                 if req.autotune.enabled and req.autotune.mode in ("pre", "both"):
-                    f0_np, at_meta = autotune_f0_contour(f0_np, req.autotune)
+                    f0_np, at_meta = autotune_f0_contour(f0_np, req.autotune, frame_rate_hz=voice_fps)
                     detected_key, detected_scale = at_meta["key"], at_meta["scale"]
                 else:
-                    detected_key, detected_scale = detect_key_and_scale(f0_np)
+                    detected_key, detected_scale = detect_key_and_scale(f0_np, frame_rate_hz=voice_fps)
                 timings["autotune_pre"] = round((time.perf_counter() - t0) * 1000.0, 1)
                 f0_target_np = f0_np
 
@@ -366,23 +478,28 @@ class ControllableTalkNet2:
                 mel = bundle.spect.force_spectrogram(tokens=tokens_t, durs=durs_t, f0=f0_t)
                 timings["talknet"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
-            # 4) Vocoding (PyTorch or ONNX Runtime) + optional GPU/XPU srec
+            # 4) Vocoding (Native 48 kHz BigVGAN OR 22.05 kHz HiFi-GAN / ONNX / srec)
             t0 = time.perf_counter()
-            if req.use_srec:
+            if is_48k:
+                assert bundle.bigvgan_vocoder is not None
+                audio, out_sr = bundle.bigvgan_vocoder.vocode(mel)
+                timings["vocode_48k"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            elif req.use_srec:
                 srec, rec_voc = self._get_srec_stack()
                 mel = srec.reconstruct(mel)
                 audio, _ = rec_voc.vocode(mel, denoise_strength=req.denoise_strength)
+                out_sr = 22050
                 timings["srec_vocode"] = round((time.perf_counter() - t0) * 1000.0, 1)
             elif bundle.onnx_vocoder is not None and bundle.vocoder is not None:
                 y_raw = bundle.onnx_vocoder.run(mel.detach().cpu().numpy()).reshape(-1)
                 audio = np.clip(y_raw, -1.0, 1.0).astype(np.float32)
+                out_sr = 22050
                 timings["vocode_onnx"] = round((time.perf_counter() - t0) * 1000.0, 1)
             else:
                 assert bundle.vocoder is not None
                 audio, _ = bundle.vocoder.vocode(mel, denoise_strength=req.denoise_strength)
+                out_sr = 22050
                 timings["vocode"] = round((time.perf_counter() - t0) * 1000.0, 1)
-
-        out_sr = 22050
 
         # 5) Determine RVC model path (explicit request OR voice's paired RVC model)
         rvc_settings = RVCSettings(**asdict(req.rvc))
@@ -400,17 +517,29 @@ class ControllableTalkNet2:
             and not req.disable_reference
         ):
             t0 = time.perf_counter()
-            out_pitch = self.get_pitch_extractor().extract_talknet_f0(audio, method="rmvpe").f0_voiced
+            out_pitch = (
+                self.get_pitch_extractor()
+                .extract_talknet_f0(
+                    audio,
+                    method="rmvpe",
+                    hop_length=voice_hop,
+                    sr=out_sr,
+                    target_frames=len(f0_target_np),
+                )
+                .f0_voiced
+            )
             audio = post_pitch_track_tdpsola(
                 audio,
                 sr=out_sr,
                 source_f0=out_pitch,
                 target_f0=f0_target_np,
+                hop_length=voice_hop,
                 strength=req.autotune.post_strength,
             )
             timings["autotune_post"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
-        # 7) RVC v2 Enhancement (40/48kHz neural timbre + Direct F0 Lock) OR 32kHz Super-Resolution
+        # 7) RVC v2 Enhancement (40/48kHz neural timbre + Direct F0 Lock) OR Super-Resolution (22k -> 48k NovaSR / 32k HiFi-SR)
+        sr_mode = (req.superres_mode or "hifisr").strip().lower()
         if use_rvc:
             t0 = time.perf_counter()
             audio, out_sr = self.get_rvc_engine().convert(
@@ -418,13 +547,18 @@ class ControllableTalkNet2:
                 out_sr,
                 rvc_settings,
                 locked_f0_hz=f0_target_np if (rvc_settings.f0_lock and not req.disable_reference) else None,
+                locked_f0_frame_rate=voice_fps,
             )
             timings["rvc"] = round((time.perf_counter() - t0) * 1000.0, 1)
-        elif req.use_superres:
+        elif not is_48k and req.use_superres and sr_mode != "off":
             t0 = time.perf_counter()
-            sr_voc = self._get_sr_vocoder()
-            audio, out_sr = sr_voc.superres(audio, out_sr, denoise_strength=req.denoise_strength)
-            timings["superres"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            if sr_mode == "novasr":
+                audio, out_sr = self._get_novasr().superres(audio, out_sr)
+                timings["superres_novasr"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            else:
+                sr_voc = self._get_sr_vocoder()
+                audio, out_sr = sr_voc.superres(audio, out_sr, denoise_strength=req.denoise_strength)
+                timings["superres"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
         if req.normalize_output:
             audio = normalize_loudness(audio, target_peak_db=-1.0)
@@ -452,6 +586,7 @@ class ControllableTalkNet2:
                 "arpa": arpa,
                 "filename": out_file.name,
                 "sample_rate": req.output_sample_rate or out_sr,
+                "native_sample_rate": voice_sr,
                 "duration_sec": round(len(audio) / float(out_sr), 2),
                 "timings_ms": timings,
                 "used_rvc": use_rvc,
@@ -466,6 +601,7 @@ class ControllableTalkNet2:
                     "autotune": asdict(req.autotune),
                     "use_srec": req.use_srec,
                     "use_superres": req.use_superres,
+                    "superres_mode": sr_mode,
                     "rvc": asdict(rvc_settings),
                 },
             }
@@ -483,6 +619,8 @@ class ControllableTalkNet2:
             f0_used_hz=f0_target_np.tolist(),
             output_path=out_path_str,
             used_rvc=use_rvc,
+            native_sample_rate=voice_sr,
+            frame_rate_hz=voice_fps,
         )
 
     def list_history(self, limit: int = 40) -> list[dict[str, Any]]:

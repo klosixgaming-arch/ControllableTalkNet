@@ -89,6 +89,34 @@ def backward_extractor(f: np.ndarray, p: np.ndarray) -> tuple[np.ndarray, float]
     return durs, avg_score
 
 
+def rescale_durations(durs_src: np.ndarray, target_total_frames: int) -> np.ndarray:
+    """Rescale integer per-state durations (e.g. 86.13 fps -> 100.0 fps) preserving exact sum and active phonemes."""
+    durs = np.asarray(durs_src, dtype=np.int64).reshape(-1)
+    if target_total_frames <= 0 or durs.size == 0 or int(durs.sum()) <= 0:
+        return np.zeros_like(durs, dtype=np.int64)
+    src_total = int(durs.sum())
+    target = int(target_total_frames)
+    if src_total == target:
+        return durs.copy()
+
+    cum = np.cumsum(durs, dtype=np.float64)
+    scaled = np.rint(cum * (float(target) / float(cum[-1]))).astype(np.int64)
+    scaled = np.maximum.accumulate(np.clip(scaled, 0, target))
+    scaled[-1] = target
+    out = np.diff(np.concatenate([[0], scaled])).astype(np.int64)
+
+    # Preserve >= 1 frame on every originally active phoneme/state when target has enough frames
+    active_mask = durs > 0
+    if target >= int(active_mask.sum()):
+        zeros = np.where(active_mask & (out == 0))[0]
+        for idx in zeros:
+            donor = int(np.argmax(out))
+            if out[donor] > 1:
+                out[donor] -= 1
+                out[idx] += 1
+    return out
+
+
 class QuartzNetAligner(nn.Module):
     """Plain-PyTorch EncDecCTCModel for `asr_talknet_aligner` (runs on GPU/XPU/ROCm/CPU)."""
 

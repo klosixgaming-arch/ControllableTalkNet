@@ -8,7 +8,9 @@ Modernized, fast, cross-vendor fork of [SortAnon/ControllableTalkNet](https://gi
   - **NVIDIA RTX 20 / 30 / 40 / 50 (including Blackwell `sm_120`):** Native PyTorch 2.x + CUDA 12.8+.
   - **AMD Radeon:** Native ROCm on Linux (`--amd-rocm`), plus ONNX Runtime DirectML (`--directml`) for Windows DX12 GPUs.
   - **CPU & Apple Silicon (MPS):** Fast fallback with RMVPE/FCPE and ONNX Runtime.
-- **100% Backwards-Compatible Models:** Loads existing `TalkNetSpect.nemo`, `TalkNetSinger.nemo`, `TalkNetDurs.nemo`, `TalkNetPitch.nemo`, `hifiganmodel`, `hifisr`, `hifirec`, and `vqgan32_universal_57000.ckpt` (`srec`) directly, caching converted `.safetensors` weights for millisecond reloads.
+- **100% Backwards-Compatible Models + Native 48 kHz Studio Mode:**
+  - **Native 48 kHz TalkNet / TalkNetSinger:** Trains 256-band log-mel spectrograms at exact `100.0 fps` (`48000 / 480`) paired with pure-PyTorch `BigVGAN-48k` (`kiriyamaX/bigvgan_48khz_256band`) for crisp, full-bandwidth 48 kHz speech and singing without per-voice vocoder training.
+  - **All Legacy 22.05 kHz Voices Supported:** Loads existing `TalkNetSpect.nemo`, `TalkNetSinger.nemo`, `TalkNetDurs.nemo`, `TalkNetPitch.nemo`, `hifiganmodel`, `hifisr`, `hifirec`, and `vqgan32_universal_57000.ckpt` (`srec`) seamlessly, plus **NovaSR** (`52 KB`) for instant 48 kHz upscaling or classic 32 kHz HiFi-SR.
 - **Singing-Grade Autotune & Interactive Piano Roll:**
   - Vibrato-preserving, key/scale-aware F0 correction (with auto key detection, note hysteresis, octave despiking, and retune glide) applied before synthesis (zero PSOLA metallic artifacts) plus improved voiced-only post-tracking.
   - Interactive browser Piano-Roll canvas to inspect, draw, smooth, and preview F0 contours.

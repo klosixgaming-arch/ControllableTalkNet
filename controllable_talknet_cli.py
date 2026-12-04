@@ -28,7 +28,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--models-dir", type=str, default=None, help="Extra models directory to search.")
     p.add_argument("--device", type=str, default="auto", help="Compute backend: auto | xpu | cuda | cuda:0 | mps | cpu.")
     p.add_argument("--pitch-extractor", type=str, default="rmvpe", choices=["rmvpe", "fcpe", "torchcrepe", "legacy"])
-    p.add_argument("--no-superres", action="store_true", help="Disable 32 kHz HiFi-GAN super-resolution.")
+    p.add_argument(
+        "--superres-mode",
+        type=str,
+        default="novasr",
+        choices=["novasr", "hifisr", "off"],
+        help="Upscaler for 22.05 kHz voices when RVC is off: novasr (48kHz), hifisr (32kHz), or off.",
+    )
+    p.add_argument("--no-superres", action="store_true", help="Disable super-resolution for 22.05 kHz voices.")
 
     # Singing autotune options
     p.add_argument("--autotune", action="store_true", help="Enable singing-grade F0 autotune.")
@@ -87,7 +94,8 @@ def main() -> None:
             preserve_vibrato=args.autotune_vibrato,
         ),
         use_srec=use_srec,
-        use_superres=not args.no_superres,
+        use_superres=not args.no_superres and args.superres_mode != "off",
+        superres_mode="off" if args.no_superres else args.superres_mode,
         rvc=RVCSettings(
             enabled=args.rvc or bool(args.rvc_model),
             model_path=args.rvc_model,

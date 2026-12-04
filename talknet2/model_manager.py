@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from talknet2.config import ROOT_DIR, AppConfig
+from talknet2.models.talknet import inspect_nemo_config
 
 SHARED_DRIVE_IDS = {
     "hifisr": "14fOprFAIlCQkVRxsfInhEPG0n-xN4QOa",
@@ -36,6 +37,8 @@ class VoiceModelInfo:
     tags: list[str] | None = None
     source: str = "local"
     downloaded: bool = True
+    sample_rate: int = 22050
+    vocoder_type: str = "hifigan"
 
 
 class ModelManager:
@@ -44,6 +47,34 @@ class ModelManager:
     def __init__(self, config: AppConfig):
         self.config = config
         self._legacy_index = self._load_legacy_model_lists()
+        self._nemo_sr_cache: dict[tuple[str, int], tuple[int, str]] = {}
+
+    def _detect_voice_audio_spec(self, main_nemo: Path, meta: dict[str, Any]) -> tuple[int, str]:
+        """Detect (sample_rate, vocoder_type) cleanly from metadata or cached .nemo YAML config."""
+        if "sample_rate" in meta and "vocoder_type" in meta:
+            return int(meta["sample_rate"]), str(meta["vocoder_type"])
+        try:
+            key = (str(main_nemo.resolve()), int(main_nemo.stat().st_mtime))
+        except Exception:
+            return 22050, "hifigan"
+        if key in self._nemo_sr_cache:
+            return self._nemo_sr_cache[key]
+        sr = 22050
+        voc = "hifigan"
+        try:
+            cfg = inspect_nemo_config(main_nemo)
+            prep = cfg.get("preprocessor") or {}
+            sr = int(prep.get("sample_rate", meta.get("sample_rate", 22050)))
+            n_mels = int(cfg.get("n_mels", prep.get("features", 80)))
+            voc = "bigvgan_48k" if (sr >= 44100 and n_mels == 256) else "hifigan"
+        except Exception:
+            pass
+        if "sample_rate" in meta:
+            sr = int(meta["sample_rate"])
+        if "vocoder_type" in meta:
+            voc = str(meta["vocoder_type"])
+        self._nemo_sr_cache[key] = (sr, voc)
+        return sr, voc
 
     def _load_legacy_model_lists(self) -> dict[str, dict[str, Any]]:
         """Map drive_id -> {name, source, is_singing} from model_lists/*.json."""
@@ -134,6 +165,7 @@ class ModelManager:
                 is_singing = singer_p.exists() or bool(legacy.get("is_singing", False))
                 has_pitch_pred = (entry / "TalkNetDurs.nemo").exists() and (entry / "TalkNetPitch.nemo").exists()
                 has_hifigan = (entry / "hifiganmodel").exists()
+                voice_sr, voc_type = self._detect_voice_audio_spec(singer_p if singer_p.exists() else spect_p, meta)
 
                 # Auto-detect sibling RVC .pth / .index inside voice folder unless overridden in meta
                 rvc_model = meta.get("rvc_model")
@@ -162,6 +194,8 @@ class ModelManager:
                         tags=list(meta.get("tags", [])),
                         source=source,
                         downloaded=True,
+                        sample_rate=voice_sr,
+                        vocoder_type=voc_type,
                     )
                 )
 

@@ -87,6 +87,7 @@ def test_dataset_slice_and_joint_talknet_plus_rvc_training(tmp_path: Path):
         train_cfg=TalkNetTrainConfig(
             mode="talknet_and_rvc",
             preset="custom",
+            talknet_sample_rate=22050,
             durs_epochs=1,
             pitch_epochs=1,
             spect_epochs=1,

@@ -18,11 +18,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from talknet2.audio.io import load_audio
+from talknet2.audio.io import load_audio, resample_audio
 from talknet2.audio.pitch import PitchExtractor
 from talknet2.device import empty_cache
 from talknet2.model_manager import SHARED_DRIVE_IDS, ModelManager
-from talknet2.models.aligner import QuartzNetAligner, load_aligner
+from talknet2.models.aligner import QuartzNetAligner, load_aligner, rescale_durations
 from talknet2.models.talknet import (
     TalkNetDurs,
     TalkNetPitch,
@@ -42,6 +42,7 @@ from talknet2.training.dataset_prep import DatasetClip, DatasetProject
 class TalkNetTrainConfig:
     mode: str = "talknet_and_rvc"  # talknet_and_rvc | singer_and_rvc | rvc_only | talknet_only | singer_only
     preset: str = "standard"  # quick | standard | best
+    talknet_sample_rate: int = 48000  # 48000 (Native BigVGAN-48k) | 22050 (Legacy HiFi-GAN)
     durs_epochs: int = 15
     pitch_epochs: int = 35
     spect_epochs: int = 120
@@ -49,7 +50,7 @@ class TalkNetTrainConfig:
     learning_rate: float = 5e-4
     min_learning_rate: float = 3e-6
     warmstart_voice_id: Optional[str] = None  # optional existing local voice to fine-tune from!
-    rvc_sample_rate: int = 40000
+    rvc_sample_rate: int = 48000
     rvc_epochs: int = 100
     rvc_batch_size: int = 4
 
@@ -99,19 +100,37 @@ def _default_pitch_cfg(f0_mean: float, f0_std: float) -> dict[str, Any]:
     return cfg
 
 
-def _default_spect_cfg(is_singer: bool = False) -> dict[str, Any]:
-    return {
-        "d_char": 128,
-        "n_mels": 80,
-        "dropout": 0.1,
-        "separable": True,
-        "train_ds": {
-            "dataset": {
-                "blanking": True,
-                "vocab": {"notation": "phonemes", "punct": True, "spaces": True, "stresses": False, "add_blank_at": "last"},
-            }
-        },
-        "preprocessor": {
+def _default_spect_cfg(is_singer: bool = False, sample_rate: int = 22050) -> dict[str, Any]:
+    is_48k = int(sample_rate) >= 44100
+    if is_48k:
+        prep_cfg: dict[str, Any] = {
+            "dither": 0.0,
+            "features": 256,
+            "frame_splicing": 1,
+            "highfreq": 24000,
+            "log": True,
+            "log_zero_guard_type": "clamp",
+            "log_zero_guard_value": 1e-5,
+            "lowfreq": 20,
+            "mag_power": 1.0,
+            "n_fft": 2048,
+            "n_window_size": 2048,
+            "window_size": False,
+            "n_window_stride": 480,
+            "window_stride": False,
+            "normalize": None,
+            "pad_to": 1,
+            "pad_value": -11.512925,
+            "preemph": None,
+            "sample_rate": 48000,
+            "exact_pad": True,
+            "window_periodic": True,
+            "stft_eps": 1e-9,
+            "stft_conv": False,
+            "window": "hann",
+        }
+    else:
+        prep_cfg = {
             "dither": 0.0,
             "features": 80,
             "frame_splicing": 1,
@@ -133,7 +152,21 @@ def _default_spect_cfg(is_singer: bool = False) -> dict[str, Any]:
             "sample_rate": 22050,
             "stft_conv": False,
             "window": "hann",
+        }
+
+    return {
+        "d_char": 128,
+        "n_mels": 256 if is_48k else 80,
+        "vocoder_type": "bigvgan_48k" if is_48k else "hifigan",
+        "dropout": 0.1,
+        "separable": True,
+        "train_ds": {
+            "dataset": {
+                "blanking": True,
+                "vocab": {"notation": "phonemes", "punct": True, "spaces": True, "stresses": False, "add_blank_at": "last"},
+            }
         },
+        "preprocessor": prep_cfg,
         "model": {
             "feat_in": 130 if is_singer else 128,
             "activation": "relu",
@@ -349,16 +382,22 @@ def train_voice_pipeline(
     want_talknet = train_cfg.mode in ("talknet_and_rvc", "singer_and_rvc", "talknet_only", "singer_only")
     want_singer = train_cfg.mode in ("singer_and_rvc", "singer_only")
     want_rvc = train_cfg.mode in ("talknet_and_rvc", "singer_and_rvc", "rvc_only")
+    is_48k = int(train_cfg.talknet_sample_rate) >= 44100
+    target_talknet_sr = 48000 if is_48k else 22050
+    result_info["sample_rate"] = target_talknet_sr
 
     # ------------------------------------------------------------------
-    # PART 1: TalkNet / TalkNetSinger training (22.05 kHz + transcripts)
+    # PART 1: TalkNet / TalkNetSinger training (Native 48 kHz BigVGAN or 22.05 kHz Legacy)
     # ------------------------------------------------------------------
     if want_talknet:
         valid_clips = [c for c in clips if c.text.strip()]
         if not valid_clips:
             raise RuntimeError("TalkNet training requires transcripts. Run Auto-Transcribe in Step 2 first.")
 
-        emit("talknet_prep", f"Extracting GPU/XPU alignments & RMVPE pitch for {len(valid_clips)} clips...")
+        emit(
+            "talknet_prep",
+            f"Extracting GPU/XPU alignments & RMVPE pitch ({target_talknet_sr} Hz) for {len(valid_clips)} clips...",
+        )
         aligner = load_aligner(dev, cache_dir, extra_dirs=model_manager.config.all_model_dirs())
         pe = PitchExtractor(dev, cache_dir, extra_dirs=model_manager.config.all_model_dirs())
 
@@ -368,23 +407,44 @@ def train_voice_pipeline(
         for idx, c in enumerate(valid_clips):
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Training cancelled by user")
-            wav_p = project.wavs_22k / c.filename
-            if not wav_p.exists():
+            wav_22_p = project.wavs_22k / c.filename
+            wav_48_p = project.wavs_48k / c.filename
+            if not wav_22_p.exists() and not wav_48_p.exists():
                 continue
-            wav_22k, _ = load_audio(wav_p, target_sr=22050, mono=True)
+
+            if wav_22_p.exists():
+                wav_22k, _ = load_audio(wav_22_p, target_sr=22050, mono=True)
+            else:
+                wav_22k, _ = load_audio(wav_48_p, target_sr=22050, mono=True)
+
             toks, _ = parser.encode(c.text)
             if not toks:
                 continue
             try:
-                durs, _ = aligner.align(wav_22k, toks)
+                durs_22k, _ = aligner.align(wav_22k, toks)
             except Exception:
                 continue
-            f0_res = pe.extract_talknet_f0(wav_22k, method="rmvpe")
+
+            if is_48k:
+                if wav_48_p.exists():
+                    wav_train, _ = load_audio(wav_48_p, target_sr=48000, mono=True)
+                else:
+                    wav_train = resample_audio(wav_22k, 22050, 48000)
+                target_frames = max(1, len(wav_train) // 480)
+                durs = rescale_durations(durs_22k, target_frames)
+                f0_res = pe.extract_talknet_f0(
+                    wav_train, method="rmvpe", hop_length=480, sr=48000, target_frames=target_frames
+                )
+            else:
+                wav_train = wav_22k
+                durs = durs_22k
+                f0_res = pe.extract_talknet_f0(wav_22k, method="rmvpe")
+
             f0 = f0_res.f0_voiced
             vf0 = f0[f0 >= 1e-5]
             if vf0.size > 0:
                 voiced_f0_vals.append(vf0)
-            samples.append({"audio": wav_22k, "tokens": toks, "durs": durs, "f0": f0})
+            samples.append({"audio": wav_train, "tokens": toks, "durs": durs, "f0": f0})
             if (idx + 1) % max(1, len(valid_clips) // 10) == 0:
                 emit("talknet_prep", f"Extracted features {idx + 1}/{len(valid_clips)}", progress=(idx + 1) / len(valid_clips))
 
@@ -417,10 +477,14 @@ def train_voice_pipeline(
         durs_pre = _find_nemo_file(warm_dir, "talknet_durs.nemo", "TalkNetDurs.nemo")
         if durs_pre:
             durs_cfg, durs_sd = read_nemo_archive(durs_pre)
+            durs_cfg["sample_rate"] = target_talknet_sr
+            durs_cfg["hop_length"] = 480 if is_48k else 256
             durs_model = TalkNetDurs(durs_cfg)
             durs_model.load_state_dict(durs_sd, strict=False)
         else:
             durs_cfg = _default_durs_cfg()
+            durs_cfg["sample_rate"] = target_talknet_sr
+            durs_cfg["hop_length"] = 480 if is_48k else 256
             durs_model = TalkNetDurs(durs_cfg)
 
         def durs_step(m: TalkNetDurs, batch):
@@ -443,10 +507,14 @@ def train_voice_pipeline(
             pitch_cfg, pitch_sd = read_nemo_archive(pitch_pre)
             pitch_cfg["f0_mean"] = f0_mean
             pitch_cfg["f0_std"] = f0_std
+            pitch_cfg["sample_rate"] = target_talknet_sr
+            pitch_cfg["hop_length"] = 480 if is_48k else 256
             pitch_model = TalkNetPitch(pitch_cfg)
             pitch_model.load_state_dict(pitch_sd, strict=False)
         else:
             pitch_cfg = _default_pitch_cfg(f0_mean, f0_std)
+            pitch_cfg["sample_rate"] = target_talknet_sr
+            pitch_cfg["hop_length"] = 480 if is_48k else 256
             pitch_model = TalkNetPitch(pitch_cfg)
 
         def pitch_step(m: TalkNetPitch, batch):
@@ -465,27 +533,46 @@ def train_voice_pipeline(
         del pitch_model
         empty_cache(dev)
 
-        # 1c) Train TalkNetSpect or TalkNetSinger
+        # 1c) Train TalkNetSpect or TalkNetSinger (256-mel 48 kHz BigVGAN OR 80-mel 22.05 kHz HiFi-GAN)
+        want_mels = 256 if is_48k else 80
         spect_pre = (
             _find_nemo_file(warm_dir, "TalkNetSinger.nemo", "talknet_singer.nemo")
             if want_singer
             else _find_nemo_file(warm_dir, "talknet_spect.nemo", "TalkNetSpect.nemo")
         )
+        any_spect_pre = spect_pre or _find_nemo_file(
+            warm_dir, "TalkNetSinger.nemo", "talknet_singer.nemo", "TalkNetSpect.nemo", "talknet_spect.nemo"
+        )
+
+        loaded_exact = False
         if spect_pre:
-            spect_cfg, spect_sd = read_nemo_archive(spect_pre)
-            spect_cls = TalkNetSinger if want_singer else TalkNetSpect
-            spect_model = spect_cls(spect_cfg)
-            spect_model.load_state_dict(spect_sd, strict=False)
-        else:
-            spect_cfg = _default_spect_cfg(is_singer=want_singer)
+            pre_cfg, pre_sd = read_nemo_archive(spect_pre)
+            pre_prep = pre_cfg.get("preprocessor") or {}
+            pre_sr = int(pre_prep.get("sample_rate", 22050))
+            pre_mels = int(pre_cfg.get("n_mels", pre_prep.get("features", 80)))
+            pre_is_singer = "singer" in str(pre_cfg.get("target", "")).lower() or "singer" in spect_pre.name.lower()
+            if pre_sr == target_talknet_sr and pre_mels == want_mels and pre_is_singer == want_singer:
+                spect_cfg = pre_cfg
+                spect_cls = TalkNetSinger if want_singer else TalkNetSpect
+                spect_model = spect_cls(spect_cfg)
+                spect_model.load_state_dict(pre_sd, strict=False)
+                loaded_exact = True
+
+        if not loaded_exact:
+            spect_cfg = _default_spect_cfg(is_singer=want_singer, sample_rate=target_talknet_sr)
             spect_model = TalkNetSinger(spect_cfg) if want_singer else TalkNetSpect(spect_cfg)
-            # If training Singer from a Spect warm-start, copy all matching weights except first conv feat_in
-            fallback_pre = _find_nemo_file(warm_dir, "talknet_spect.nemo", "TalkNetSpect.nemo")
-            if want_singer and fallback_pre:
-                _, fb_sd = read_nemo_archive(fallback_pre)
+            # Warm-start encoder & embedding weights cleanly from any existing checkpoint (22k->48k or Spect->Singer!)
+            if any_spect_pre:
+                _, fb_sd = read_nemo_archive(any_spect_pre)
                 own = spect_model.state_dict()
-                compat = {k: v for k, v in fb_sd.items() if k in own and own[k].shape == v.shape}
+                compat = {
+                    k: v
+                    for k, v in fb_sd.items()
+                    if k in own and not k.startswith("preprocessor.") and own[k].shape == v.shape
+                }
                 spect_model.load_state_dict(compat, strict=False)
+
+        l1_w = 0.5 if is_48k else 0.0
 
         def spect_step(m: TalkNetSpect, batch):
             audio, audio_len, text, text_len, durs, f0, _ = batch
@@ -494,9 +581,9 @@ def train_voice_pipeline(
             with torch.no_grad():
                 true_mel, mel_len = m.preprocessor(audio, audio_len)
             pred_mel = m(text, text_len, durs, f0)
-            return m.compute_loss(true_mel, mel_len, pred_mel)
+            return m.compute_loss(true_mel, mel_len, pred_mel, l1_weight=l1_w)
 
-        stage_lbl = "TalkNetSinger" if want_singer else "TalkNetSpect"
+        stage_lbl = f"{'TalkNetSinger' if want_singer else 'TalkNetSpect'} ({'48k' if is_48k else '22k'})"
         _run_train_loop(
             spect_model, dl, train_cfg.spect_epochs, train_cfg.learning_rate, train_cfg.min_learning_rate,
             dev, spect_step, stage_lbl, progress_cb, cancel_event,
@@ -506,15 +593,16 @@ def train_voice_pipeline(
         del spect_model
         empty_cache(dev)
 
-        # Copy warm-start or universal HiFi-GAN so the voice is immediately playable standalone
-        hifi_src = (warm_dir / "hifiganmodel") if (warm_dir and (warm_dir / "hifiganmodel").exists()) else None
-        if hifi_src is None:
-            try:
-                hifi_src = model_manager.ensure_shared_asset("hifigan_universal_g")
-            except Exception:
-                hifi_src = None
-        if hifi_src is not None and not (out_voice_dir / "hifiganmodel").exists():
-            shutil.copy2(hifi_src, out_voice_dir / "hifiganmodel")
+        # Legacy 22.05 kHz voices need a companion hifiganmodel; 48 kHz voices use shared universal BigVGAN-48k
+        if not is_48k:
+            hifi_src = (warm_dir / "hifiganmodel") if (warm_dir and (warm_dir / "hifiganmodel").exists()) else None
+            if hifi_src is None:
+                try:
+                    hifi_src = model_manager.ensure_shared_asset("hifigan_universal_g")
+                except Exception:
+                    hifi_src = None
+            if hifi_src is not None and not (out_voice_dir / "hifiganmodel").exists():
+                shutil.copy2(hifi_src, out_voice_dir / "hifiganmodel")
 
     # ------------------------------------------------------------------
     # PART 2: RVC v2 training on 48 kHz master clips (after TalkNet or standalone!)
@@ -549,9 +637,11 @@ def train_voice_pipeline(
             "name": voice_name.strip() or slug,
             "source": "trained",
             "is_singing": want_singer,
+            "sample_rate": target_talknet_sr,
+            "vocoder_type": "bigvgan_48k" if is_48k else "hifigan",
             "rvc_model": str(rvc_pth) if rvc_pth else None,
             "rvc_index": str(rvc_idx) if rvc_idx else None,
-            "notes": f"Trained with ControllableTalkNet 2.0 ({train_cfg.mode}, {train_cfg.preset})",
+            "notes": f"Trained with ControllableTalkNet 2.0 ({train_cfg.mode}, {train_cfg.preset}, {target_talknet_sr // 1000} kHz)",
         }
         (out_voice_dir / "talknet2_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 

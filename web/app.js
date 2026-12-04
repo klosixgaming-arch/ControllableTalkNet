@@ -5,6 +5,7 @@ const state = {
   rvcModels: [],
   references: [],
   refPath: null,
+  f0FrameRate: 22050 / 256,
   origF0: [],
   editedF0: [],
   previewF0: [],
@@ -93,7 +94,8 @@ async function loadVoices() {
   const opts = state.voices.length
     ? state.voices
         .map((v) => {
-          const tags = [v.is_singing ? "Singing" : "Speech", v.rvc_model ? "+RVC" : ""].filter(Boolean).join(" ");
+          const srTag = (v.sample_rate || 22050) >= 44100 ? "48kHz" : "22kHz";
+          const tags = [srTag, v.is_singing ? "Singing" : "Speech", v.rvc_model ? "+RVC" : ""].filter(Boolean).join(" ");
           return `<option value="${v.id}">${v.name} [${tags}]</option>`;
         })
         .join("")
@@ -103,7 +105,9 @@ async function loadVoices() {
   $("#batch-voice").innerHTML = opts;
   $("#train-warmstart").innerHTML =
     `<option value="">Auto (Pretrained / First Local Voice)</option>` +
-    state.voices.map((v) => `<option value="${v.id}">${v.name}</option>`).join("");
+    state.voices
+      .map((v) => `<option value="${v.id}">${v.name} [${(v.sample_rate || 22050) >= 44100 ? "48kHz" : "22kHz"}]</option>`)
+      .join("");
 
   onVoiceSelected();
   renderModelsTable();
@@ -130,12 +134,20 @@ function onVoiceSelected() {
   const v = state.voices.find((x) => x.id === vid);
   if (!v) return;
 
+  const is48k = (v.sample_rate || 22050) >= 44100;
   const badges = [];
+  badges.push(is48k ? `<span class="badge badge-48k">48 kHz Native</span>` : `<span class="badge badge-22k">22.05 kHz</span>`);
   if (v.is_singing) badges.push(`<span class="badge badge-sing">Singing</span>`);
   if (v.has_pitch_pred) badges.push(`<span class="badge badge-dra">Pitch Pred</span>`);
   if (v.rvc_model) badges.push(`<span class="badge badge-rvc">RVC Paired</span>`);
   $("#voice-badges").innerHTML = badges.join("");
   $("#voice-notes").textContent = v.notes || `Loaded from: ${v.path}`;
+
+  $("#superres-mode").disabled = is48k;
+  $("#chk-srec").disabled = is48k;
+  $("#superres-note").textContent = is48k
+    ? "Native 48 kHz BigVGAN active (upscaling and srec not needed)."
+    : "Applies to 22.05 kHz voices when RVC is off.";
 
   if (v.default_pitch_shift) {
     $("#rng-shift").value = v.default_pitch_shift;
@@ -203,8 +215,13 @@ async function selectAndAnalyzeRef(path, name) {
     const res = await api("/api/references/analyze", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path, pitch_extractor: $("#pitch-extractor").value }),
+      body: JSON.stringify({
+        path,
+        pitch_extractor: $("#pitch-extractor").value,
+        voice_id: $("#voice-select").value || null,
+      }),
     });
+    state.f0FrameRate = res.frame_rate_hz || (22050 / 256);
     state.origF0 = res.f0_hz;
     state.editedF0 = [...res.f0_hz];
     state.previewF0 = [...res.f0_hz];
@@ -398,7 +415,7 @@ $("#btn-pitch-preview").addEventListener("click", async () => {
   const res = await fetch("/api/pitch/debug-audio", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ f0_hz: f0 }),
+    body: JSON.stringify({ f0_hz: f0, frame_rate_hz: state.f0FrameRate }),
   });
   const blob = await res.blob();
   const player = $("#pitch-preview-player");
@@ -433,6 +450,7 @@ function updateAutotunePreview() {
           strength: parseFloat($("#rng-at-strength").value) / 100,
           retune_speed_ms: parseFloat($("#rng-at-speed").value),
           preserve_vibrato: parseFloat($("#rng-at-vib").value) / 100,
+          frame_rate_hz: state.f0FrameRate,
         }),
       });
       state.previewF0 = res.f0_tuned_hz;
@@ -481,6 +499,7 @@ async function doGenerate() {
       speed: parseFloat($("#num-speed").value || "1.0"),
       pitch_extractor: $("#pitch-extractor").value,
       custom_f0_hz: state.pitchEditedByUser ? state.editedF0 : null,
+      custom_f0_frame_rate: state.f0FrameRate,
       autotune: {
         enabled: $("#chk-autotune").checked,
         mode: $("#at-mode").value,
@@ -491,7 +510,8 @@ async function doGenerate() {
         preserve_vibrato: parseFloat($("#rng-at-vib").value) / 100,
       },
       use_srec: $("#chk-srec").checked,
-      use_superres: $("#chk-superres").checked,
+      use_superres: $("#superres-mode").value !== "off",
+      superres_mode: $("#superres-mode").value,
       normalize_output: $("#chk-norm").checked,
       rvc: {
         enabled: $("#chk-rvc").checked,
@@ -578,7 +598,11 @@ async function loadHistory() {
       $("#rng-shift").value = s.pitch_shift_semitones || 0;
       $("#lbl-shift").textContent = s.pitch_shift_semitones || 0;
       $("#chk-srec").checked = !!s.use_srec;
-      $("#chk-superres").checked = s.use_superres !== false;
+      if (s.superres_mode) {
+        $("#superres-mode").value = s.superres_mode;
+      } else {
+        $("#superres-mode").value = s.use_superres === false ? "off" : "novasr";
+      }
       if (s.autotune) {
         $("#chk-autotune").checked = !!s.autotune.enabled;
         $("#at-mode").value = s.autotune.mode || "pre";
@@ -736,9 +760,10 @@ $("#btn-train-start").addEventListener("click", async () => {
         voice_name: name,
         mode: $("#train-mode").value,
         preset: $("#train-preset").value,
+        talknet_sample_rate: parseInt($("#train-talknet-sr").value || "48000", 10),
         warmstart_voice_id: $("#train-warmstart").value || null,
         batch_size: parseInt($("#train-batch").value || "16", 10),
-        rvc_sample_rate: parseInt($("#train-rvc-sr").value || "40000", 10),
+        rvc_sample_rate: parseInt($("#train-rvc-sr").value || "48000", 10),
         rvc_batch_size: parseInt($("#train-rvc-batch").value || "4", 10),
       }),
     });
@@ -817,7 +842,13 @@ $("#btn-batch-run").addEventListener("click", async () => {
     const res = await api("/api/batch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ voice_id, lines, rvc: { enabled: $("#batch-rvc").checked } }),
+      body: JSON.stringify({
+        voice_id,
+        lines,
+        use_superres: $("#superres-mode").value !== "off",
+        superres_mode: $("#superres-mode").value,
+        rvc: { enabled: $("#batch-rvc").checked },
+      }),
     });
     $("#batch-results").innerHTML =
       `<a class="btn btn-primary btn-sm" href="${res.zip_url}" download>Download All (.zip)</a>` +
@@ -903,7 +934,7 @@ function renderModelsTable() {
       (v) => `
     <tr>
       <td><input type="text" class="input m-name" data-id="${v.id}" value="${v.name.replace(/"/g, "&quot;")}" /></td>
-      <td>${v.is_singing ? '<span class="badge badge-sing">Singing</span> ' : ""}${v.has_pitch_pred ? '<span class="badge badge-dra">DRA</span> ' : ""}${v.rvc_model ? '<span class="badge badge-rvc">RVC</span>' : ""}</td>
+      <td>${(v.sample_rate || 22050) >= 44100 ? '<span class="badge badge-48k">48 kHz</span> ' : '<span class="badge badge-22k">22.05 kHz</span> '}${v.is_singing ? '<span class="badge badge-sing">Singing</span> ' : ""}${v.has_pitch_pred ? '<span class="badge badge-dra">DRA</span> ' : ""}${v.rvc_model ? '<span class="badge badge-rvc">RVC</span>' : ""}</td>
       <td>
         <select class="input m-rvc" data-id="${v.id}">
           <option value="">None</option>

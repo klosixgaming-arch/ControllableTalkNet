@@ -172,7 +172,14 @@
                   </select>
                 </label>
                 <label class="check"><input type="checkbox" id="chk-srec" /> Reduce metallic noise (GPU/XPU VQGAN srec)</label>
-                <label class="check"><input type="checkbox" id="chk-superres" checked /> 32 kHz Super-Resolution (when RVC off)</label>
+                <label>Super-Resolution (22.05 kHz Voices)
+                  <select id="superres-mode" class="input">
+                    <option value="novasr" selected>48 kHz NovaSR (Fastest 48k Upscale)</option>
+                    <option value="hifisr">32 kHz HiFi-SR (Classic Legacy)</option>
+                    <option value="off">Off (Raw 22.05 kHz)</option>
+                  </select>
+                </label>
+                <div class="hint" id="superres-note">Applies to 22.05 kHz voices when RVC is off.</div>
                 <label class="check"><input type="checkbox" id="chk-norm" checked /> Loudness Normalize</label>
 
                 <hr class="divider" />
@@ -227,7 +234,7 @@
             <input type="file" id="train-file-input" accept="audio/*" multiple hidden />
             <span>Drop voice recordings here (any format, any length) or <strong>click to select files</strong></span>
           </div>
-          <div id="train-stats-bar" class="stats-bar mt-sm">Upload raw audio to begin. Master clips stay at 48 kHz for RVC and 22.05 kHz for TalkNet.</div>
+          <div id="train-stats-bar" class="stats-bar mt-sm">Upload raw audio to begin. Master clips stay at 48 kHz for Native 48 kHz TalkNet &amp; RVC (and 22.05 kHz for legacy TalkNet).</div>
           <div id="train-warnings" class="warn-inline hidden"></div>
         </div>
 
@@ -290,6 +297,12 @@
                 <option value="best">Best (Longer training)</option>
               </select>
             </label>
+            <label>TalkNet Sample Rate
+              <select id="train-talknet-sr" class="input">
+                <option value="48000" selected>48 kHz Native (BigVGAN-48k, 256-mel, Studio)</option>
+                <option value="22050">22.05 kHz Legacy (HiFi-GAN, 80-mel, Classic .nemo)</option>
+              </select>
+            </label>
             <label>Warm-Start TalkNet From
               <select id="train-warmstart" class="input">
                 <option value="">Auto (Pretrained / First Local Voice)</option>
@@ -297,8 +310,8 @@
             </label>
             <label>RVC Sample Rate
               <select id="train-rvc-sr" class="input">
-                <option value="40000" selected>40 kHz (Standard RVC v2)</option>
-                <option value="48000">48 kHz (Studio / Singing)</option>
+                <option value="48000" selected>48 kHz (Studio / Singing)</option>
+                <option value="40000">40 kHz (Standard RVC v2)</option>
               </select>
             </label>
             <label>TalkNet Batch Size

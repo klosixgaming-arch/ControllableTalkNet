@@ -174,12 +174,12 @@ def autotune_f0_contour(
     resolved_key = settings.key
     resolved_scale = settings.scale
     if resolved_key.lower() == "auto":
-        auto_key, auto_scale = detect_key_and_scale(f0)
+        auto_key, auto_scale = detect_key_and_scale(f0, frame_rate_hz=frame_rate_hz)
         resolved_key = auto_key
         if resolved_scale.lower() == "auto":
             resolved_scale = auto_scale
     elif resolved_scale.lower() == "auto":
-        _, resolved_scale = detect_key_and_scale(f0)
+        _, resolved_scale = detect_key_and_scale(f0, frame_rate_hz=frame_rate_hz)
 
     meta = {"key": resolved_key, "scale": resolved_scale}
     if not settings.enabled or settings.strength <= 0.0:
@@ -344,7 +344,7 @@ def post_pitch_track_tdpsola(
             p_tgt = default_period
             half_w = int(round(default_period))
 
-        half_w = max(32, min(half_w, 1024))
+        half_w = max(32, min(half_w, max(1024, int(sr * 0.045))))
         w_len = 2 * half_w + 1
         win = np.hanning(w_len)
 

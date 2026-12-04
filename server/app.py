@@ -117,7 +117,14 @@ def api_preload_voice(voice_id: str):
     eng = get_engine()
     try:
         b = eng.load_voice(voice_id)
-        return {"status": "loaded", "voice_id": voice_id, "name": b.info.name, "is_singing": b.info.is_singing}
+        return {
+            "status": "loaded",
+            "voice_id": voice_id,
+            "name": b.info.name,
+            "is_singing": b.info.is_singing,
+            "sample_rate": b.info.sample_rate,
+            "vocoder_type": b.info.vocoder_type,
+        }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -220,13 +227,14 @@ def api_get_reference_file(filename: str):
 class AnalyzeRefRequest(BaseModel):
     path: str
     pitch_extractor: str = "rmvpe"
+    voice_id: Optional[str] = None
 
 
 @app.post("/api/references/analyze")
 def api_analyze_reference(body: AnalyzeRefRequest):
     eng = get_engine()
     try:
-        return eng.analyze_reference(body.path, pitch_extractor=body.pitch_extractor)
+        return eng.analyze_reference(body.path, pitch_extractor=body.pitch_extractor, voice_id=body.voice_id)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -254,6 +262,7 @@ class AutotunePreviewRequest(BaseModel):
     retune_speed_ms: float = 25.0
     preserve_vibrato: float = 0.75
     despike: bool = True
+    frame_rate_hz: float = 22050.0 / 256.0
 
 
 @app.post("/api/pitch/autotune-preview")
@@ -275,17 +284,19 @@ def api_autotune_preview(body: AutotunePreviewRequest):
             preserve_vibrato=body.preserve_vibrato,
             despike=body.despike,
         ),
+        frame_rate_hz=body.frame_rate_hz,
     )
     return {"f0_tuned_hz": tuned.tolist(), **meta}
 
 
 class DebugPitchRequest(BaseModel):
     f0_hz: list[float]
+    frame_rate_hz: float = 22050.0 / 256.0
 
 
 @app.post("/api/pitch/debug-audio")
 def api_debug_pitch_audio(body: DebugPitchRequest):
-    wav_bytes = get_engine().debug_pitch_wav(body.f0_hz)
+    wav_bytes = get_engine().debug_pitch_wav(body.f0_hz, frame_rate_hz=body.frame_rate_hz)
     return Response(content=wav_bytes, media_type="audio/wav")
 
 
@@ -326,9 +337,11 @@ class SynthesizePayload(BaseModel):
     speed: float = 1.0
     pitch_extractor: str = "rmvpe"
     custom_f0_hz: Optional[list[float]] = None
+    custom_f0_frame_rate: Optional[float] = None
     autotune: AutotunePayload = Field(default_factory=AutotunePayload)
     use_srec: bool = False
     use_superres: bool = True
+    superres_mode: str = "hifisr"
     denoise_strength: float = 35.0
     normalize_output: bool = True
     rvc: RVCPayload = Field(default_factory=RVCPayload)
@@ -349,9 +362,11 @@ def api_synthesize(body: SynthesizePayload):
             speed=body.speed,
             pitch_extractor=body.pitch_extractor,
             custom_f0_hz=body.custom_f0_hz,
+            custom_f0_frame_rate=body.custom_f0_frame_rate,
             autotune=AutotuneSettings(**body.autotune.model_dump()),
             use_srec=body.use_srec,
             use_superres=body.use_superres,
+            superres_mode=body.superres_mode,
             denoise_strength=body.denoise_strength,
             normalize_output=body.normalize_output,
             rvc=RVCSettings(**body.rvc.model_dump()),
@@ -365,6 +380,7 @@ def api_synthesize(body: SynthesizePayload):
             "audio_url": f"/api/outputs/{fname}",
             "filename": fname,
             "sample_rate": body.output_sample_rate or res.sample_rate,
+            "native_sample_rate": res.native_sample_rate,
             "duration_sec": round(len(res.audio) / float(res.sample_rate), 2),
             "arpa": res.arpa,
             "timings_ms": res.timings_ms,
@@ -385,6 +401,7 @@ class BatchRequest(BaseModel):
     pitch_shift_semitones: float = 0.0
     use_srec: bool = False
     use_superres: bool = True
+    superres_mode: str = "hifisr"
     rvc: RVCPayload = Field(default_factory=RVCPayload)
     output_format: str = "wav"
 
@@ -407,6 +424,7 @@ def api_batch(body: BatchRequest):
                 pitch_shift_semitones=body.pitch_shift_semitones,
                 use_srec=body.use_srec,
                 use_superres=body.use_superres,
+                superres_mode=body.superres_mode,
                 rvc=RVCSettings(**body.rvc.model_dump()),
                 output_format=body.output_format,
             )
@@ -599,13 +617,14 @@ class StartTrainPayload(BaseModel):
     voice_name: str
     mode: str = "talknet_and_rvc"  # talknet_and_rvc | singer_and_rvc | rvc_only | talknet_only | singer_only
     preset: str = "standard"  # quick | standard | best
+    talknet_sample_rate: int = 48000
     durs_epochs: int = 0
     pitch_epochs: int = 0
     spect_epochs: int = 0
     batch_size: int = 16
     learning_rate: float = 5e-4
     warmstart_voice_id: Optional[str] = None
-    rvc_sample_rate: int = 40000
+    rvc_sample_rate: int = 48000
     rvc_epochs: int = 0
     rvc_batch_size: int = 4
 
@@ -617,6 +636,7 @@ def api_train_start(name: str, body: StartTrainPayload):
     tcfg = TalkNetTrainConfig(
         mode=body.mode,
         preset=body.preset,
+        talknet_sample_rate=body.talknet_sample_rate,
         durs_epochs=body.durs_epochs,
         pitch_epochs=body.pitch_epochs,
         spect_epochs=body.spect_epochs,

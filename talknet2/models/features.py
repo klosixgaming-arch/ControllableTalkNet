@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any, Optional
 
 import librosa
@@ -164,6 +165,8 @@ class FilterbankFeatures(nn.Module):
         stft_conv: bool = False,
         pad_value: float = 0.0,
         mag_power: float = 2.0,
+        window_periodic: bool = False,
+        stft_eps: float = 0.0,
     ):
         super().__init__()
         self.log_zero_guard_value = log_zero_guard_value
@@ -174,6 +177,7 @@ class FilterbankFeatures(nn.Module):
         self.stft_pad_amount = (self.n_fft - self.hop_length) // 2 if exact_pad else None
         self.stft_exact_pad = stft_exact_pad
         self.stft_conv = stft_conv
+        self.stft_eps = float(stft_eps)
 
         if stft_conv:
             self.stft: Optional[ConvSTFT] = ConvSTFT(
@@ -191,7 +195,7 @@ class FilterbankFeatures(nn.Module):
                 None: None,
             }
             wfn = torch_windows.get(window)
-            w = wfn(self.win_length, periodic=False) if wfn is not None else None
+            w = wfn(self.win_length, periodic=window_periodic) if wfn is not None else None
             self.register_buffer("window", w)
 
         self.normalize = normalize
@@ -203,10 +207,10 @@ class FilterbankFeatures(nn.Module):
         self.pad_to = pad_to
         highfreq = highfreq or (sample_rate / 2)
 
-        fb = torch.tensor(
-            librosa.filters.mel(sr=sample_rate, n_fft=self.n_fft, n_mels=nfilt, fmin=lowfreq, fmax=highfreq),
-            dtype=torch.float32,
-        ).unsqueeze(0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            fb_arr = librosa.filters.mel(sr=sample_rate, n_fft=self.n_fft, n_mels=nfilt, fmin=lowfreq, fmax=highfreq)
+        fb = torch.tensor(fb_arr, dtype=torch.float32).unsqueeze(0)
         self.register_buffer("fb", fb)
 
         self.pad_value = pad_value
@@ -257,7 +261,7 @@ class FilterbankFeatures(nn.Module):
                     return_complex=True,
                 )
                 spec = torch.view_as_real(stft_out)
-                spec = torch.sqrt(spec.pow(2).sum(-1))
+                spec = torch.sqrt(spec.pow(2).sum(-1) + self.stft_eps) if self.stft_eps > 0 else torch.sqrt(spec.pow(2).sum(-1))
 
         if self.mag_power != 1.0:
             spec = spec.pow(self.mag_power)
@@ -317,6 +321,8 @@ class AudioToMelSpectrogramPreprocessor(nn.Module):
         stft_conv: bool = False,
         pad_value: float = -11.52,
         mag_power: float = 1.0,
+        window_periodic: bool = False,
+        stft_eps: float = 0.0,
         **_ignored: Any,
     ):
         super().__init__()
@@ -348,6 +354,8 @@ class AudioToMelSpectrogramPreprocessor(nn.Module):
             stft_conv=stft_conv,
             pad_value=pad_value,
             mag_power=mag_power,
+            window_periodic=window_periodic,
+            stft_eps=stft_eps,
         )
 
     def forward(self, input_signal: torch.Tensor, length: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

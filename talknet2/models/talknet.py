@@ -236,22 +236,34 @@ class TalkNetPitch(nn.Module):
 
 
 class TalkNetSpect(nn.Module):
-    """Plain-PyTorch TalkNetSpectModel (speaking + reference transfer)."""
+    """Plain-PyTorch TalkNetSpectModel (speaking + reference transfer, 22.05 kHz or native 48 kHz)."""
 
     def __init__(self, cfg: dict[str, Any]):
         super().__init__()
         self.cfg = cfg
         self.vocab = _vocab_from_cfg(cfg)
         self.blanking = bool(cfg.get("train_ds", {}).get("dataset", {}).get("blanking", True))
-        self.preprocessor = _preprocessor_from_cfg(cfg.get("preprocessor"))
+        prep_cfg = cfg.get("preprocessor") or {}
+        self.sample_rate = int(prep_cfg.get("sample_rate", 22050))
+        self.hop_length = int(prep_cfg.get("n_window_stride", 256))
+        self.n_mels = int(cfg.get("n_mels", prep_cfg.get("features", 80)))
+        self.preprocessor = _preprocessor_from_cfg(prep_cfg or None)
         self.embed = GaussianEmbedding(self.vocab, cfg["d_char"])
         self.norm_f0 = MaskedInstanceNorm1d(1)
         self.res_f0 = StyleResidual(cfg["d_char"], 1, kernel_size=3)
         self.model = _encoder_from_cfg(cfg["model"])
         d_out = cfg["model"]["jasper"][-1]["filters"]
-        self.proj = nn.Conv1d(d_out, cfg.get("n_mels", 80), kernel_size=1)
+        self.proj = nn.Conv1d(d_out, self.n_mels, kernel_size=1)
         self._durs_model: Optional[TalkNetDurs] = None
         self._pitch_model: Optional[TalkNetPitch] = None
+
+    @property
+    def frame_rate_hz(self) -> float:
+        return float(self.sample_rate) / float(self.hop_length)
+
+    @property
+    def is_48k(self) -> bool:
+        return self.sample_rate >= 44100 and self.n_mels == 256
 
     def attach_predictors(self, durs_model: Optional[TalkNetDurs], pitch_model: Optional[TalkNetPitch]) -> None:
         self._durs_model = durs_model
@@ -281,10 +293,22 @@ class TalkNetSpect(nn.Module):
         return self.proj(y)
 
     @staticmethod
-    def compute_loss(true_mel: torch.Tensor, mel_len: torch.Tensor, pred_mel: torch.Tensor) -> torch.Tensor:
+    def compute_loss(
+        true_mel: torch.Tensor,
+        mel_len: torch.Tensor,
+        pred_mel: torch.Tensor,
+        l1_weight: float = 0.0,
+    ) -> torch.Tensor:
         # Match time dimensions if off by 1 frame
         t_min = min(pred_mel.shape[-1], true_mel.shape[-1])
-        loss = F.mse_loss(pred_mel[..., :t_min], true_mel[..., :t_min], reduction="none").mean(dim=-2)
+        p = pred_mel[..., :t_min]
+        t = true_mel[..., :t_min]
+        mse = F.mse_loss(p, t, reduction="none").mean(dim=-2)
+        if l1_weight > 0.0:
+            l1 = F.l1_loss(p, t, reduction="none").mean(dim=-2)
+            loss = (1.0 - float(l1_weight)) * mse + float(l1_weight) * l1
+        else:
+            loss = mse
         mask = get_mask_from_lengths(mel_len.clamp(max=t_min)).float()
         return (loss * mask).sum() / mask.sum().clamp(min=1.0)
 
@@ -368,6 +392,18 @@ def _file_fingerprint(path: Path) -> str:
     st = path.stat()
     key = f"{path.resolve()}|{st.st_size}|{int(st.st_mtime)}"
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def inspect_nemo_config(nemo_path: str | Path) -> dict[str, Any]:
+    """Read ONLY model_config.yaml from a .nemo tar archive without deserializing model_weights.ckpt."""
+    nemo_path = Path(nemo_path)
+    with tarfile.open(nemo_path, "r:*") as tf:
+        for member in tf.getmembers():
+            if member.name.lstrip("./") == "model_config.yaml":
+                raw = tf.extractfile(member)
+                assert raw is not None
+                return yaml.safe_load(raw.read().decode("utf-8"))
+    raise ValueError(f"Invalid .nemo archive (missing model_config.yaml): {nemo_path}")
 
 
 def read_nemo_archive(nemo_path: str | Path) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
