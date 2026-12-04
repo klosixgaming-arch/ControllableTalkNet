@@ -20,6 +20,7 @@ from talknet2.audio.autotune import NOTE_NAMES, SCALES, AutotuneSettings, autotu
 from talknet2.audio.io import load_audio, save_audio_bytes
 from talknet2.config import ROOT_DIR, AppConfig
 from talknet2.device import empty_cache, get_system_info, select_device
+from talknet2.engines import SeedVCSettings, VoxCPM2Settings, engine_status
 from talknet2.pipeline import ControllableTalkNet2, SynthesisRequest
 from talknet2.rvc.inference import RVCSettings
 from talknet2.rvc.trainer import list_rvc_pretrains
@@ -96,6 +97,7 @@ def _system_payload(eng: ControllableTalkNet2) -> dict[str, Any]:
         "keys": ["auto", *NOTE_NAMES],
         "presets": PRESETS,
         "rvc_pretrains": list_rvc_pretrains(),
+        "engines": engine_status(eng.config.cache_dir),
     }
 
 
@@ -124,6 +126,7 @@ def api_update_config(body: ConfigUpdate):
         setattr(eng.config, k, v)
     eng.config.save()
     if changed_device:
+        eng.unload_aux_engines()
         _engine = ControllableTalkNet2(eng.config)
         eng = _engine
     elif changed_whisper:
@@ -411,12 +414,34 @@ class RVCPayload(BaseModel):
     ref_blend: float = 0.0
 
 
+class VoxCPM2Payload(BaseModel):
+    mode: str = "prompt_lora"
+    style_prompt: str = ""
+    cfg_value: float = 2.0
+    inference_timesteps: int = 25
+    seed: int = -1
+    max_len: int = 2048
+    prompt_wav_path: Optional[str] = None
+    prompt_text: Optional[str] = None
+    reference_wav_path: Optional[str] = None
+
+
+class SeedVCPayload(BaseModel):
+    auto_f0_adjust: bool = True
+    diffusion_steps: int = 45
+    inference_cfg_rate: float = 0.7
+    length_adjust: float = 1.0
+    semi_tone_shift: int = 0
+    target_prompt_path: Optional[str] = None
+
+
 class SynthesizePayload(BaseModel):
     voice_id: str = ""
     transcript: str = ""
     reference_audio_path: Optional[str] = None
     disable_reference: bool = False
     direct_rvc: bool = False
+    engine: str = "talknet"
     pitch_shift_semitones: float = 0.0
     speed: float = 1.0
     pitch_extractor: str = "rmvpe"
@@ -430,6 +455,8 @@ class SynthesizePayload(BaseModel):
     denoise_strength: float = 35.0
     normalize_output: bool = True
     rvc: RVCPayload = Field(default_factory=RVCPayload)
+    voxcpm2: VoxCPM2Payload = Field(default_factory=VoxCPM2Payload)
+    seedvc: SeedVCPayload = Field(default_factory=SeedVCPayload)
     output_format: str = "wav"
     output_sample_rate: Optional[int] = None
 
@@ -444,6 +471,7 @@ def api_synthesize(body: SynthesizePayload):
             reference_audio_path=body.reference_audio_path,
             disable_reference=body.disable_reference,
             direct_rvc=body.direct_rvc,
+            engine=body.engine,
             pitch_shift_semitones=body.pitch_shift_semitones,
             speed=body.speed,
             pitch_extractor=body.pitch_extractor,
@@ -457,6 +485,8 @@ def api_synthesize(body: SynthesizePayload):
             denoise_strength=body.denoise_strength,
             normalize_output=body.normalize_output,
             rvc=RVCSettings(**body.rvc.model_dump()),
+            voxcpm2=VoxCPM2Settings(**body.voxcpm2.model_dump()),
+            seedvc=SeedVCSettings(**body.seedvc.model_dump()),
             output_format=body.output_format,
             output_sample_rate=body.output_sample_rate,
         )
@@ -818,6 +848,11 @@ class StartTrainPayload(BaseModel):
     rvc_epochs: int = 0
     rvc_batch_size: int = 0  # 0 = hardware-auto
     rvc_pretrain: str = "titan"
+    voxcpm2_rank: int = 64
+    voxcpm2_steps: int = 0
+    voxcpm2_lr: float = 6e-5
+    voxcpm2_auto_tags: bool = True
+    seedvc_steps: int = 0
     resume: bool = False
     auto_stop: bool = True
     early_stop_patience: int = 0
@@ -840,6 +875,11 @@ def _build_train_cfg(body: StartTrainPayload) -> TalkNetTrainConfig:
         rvc_epochs=body.rvc_epochs,
         rvc_batch_size=body.rvc_batch_size,
         rvc_pretrain=body.rvc_pretrain,
+        voxcpm2_rank=body.voxcpm2_rank,
+        voxcpm2_steps=body.voxcpm2_steps,
+        voxcpm2_lr=body.voxcpm2_lr,
+        voxcpm2_auto_tags=body.voxcpm2_auto_tags,
+        seedvc_steps=body.seedvc_steps,
         resume=body.resume,
         auto_stop=body.auto_stop,
         early_stop_patience=body.early_stop_patience,
@@ -855,6 +895,7 @@ def api_train_start(name: str, body: StartTrainPayload):
     tdev = _resolved_train_device(eng, body.train_device)
 
     def run(cb, cancel_ev, stop_early_ev):
+        eng.unload_aux_engines()
         res = train_voice_pipeline(
             project=proj,
             voice_name=body.voice_name,
@@ -886,6 +927,7 @@ def api_train_auto(name: str, body: StartTrainPayload):
     tdev = _resolved_train_device(eng, body.train_device)
 
     def run(cb, cancel_ev, stop_early_ev):
+        eng.unload_aux_engines()
         res = auto_prepare_and_train(
             project=proj,
             voice_name=body.voice_name,
@@ -919,6 +961,7 @@ def api_train_resume(name: str, body: StartTrainPayload):
     tdev = _resolved_train_device(eng, body.train_device)
 
     def run(cb, cancel_ev, stop_early_ev):
+        eng.unload_aux_engines()
         res = resume_voice_training(
             project=proj,
             voice_name=body.voice_name,

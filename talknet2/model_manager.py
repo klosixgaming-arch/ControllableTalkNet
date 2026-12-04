@@ -40,6 +40,11 @@ class VoiceModelInfo:
     sample_rate: int = 22050
     vocoder_type: str = "hifigan"
     deletable: bool = False
+    has_talknet: bool = True
+    has_voxcpm2_lora: bool = False
+    voxcpm2_lora_dir: Optional[str] = None
+    has_seedvc_v1_f0: bool = False
+    seedvc_v1_f0_dir: Optional[str] = None
 
 
 class ModelManager:
@@ -150,7 +155,14 @@ class ModelManager:
                     continue
                 spect_p = entry / "TalkNetSpect.nemo"
                 singer_p = entry / "TalkNetSinger.nemo"
-                if not spect_p.exists() and not singer_p.exists():
+                has_talknet = spect_p.exists() or singer_p.exists()
+                vox_dir = entry / "voxcpm2_lora"
+                has_vox = vox_dir.is_dir() and (
+                    (vox_dir / "lora_weights.safetensors").exists() or (vox_dir / "lora_weights.ckpt").exists()
+                )
+                seed_dir = entry / "seedvc_v1_f0"
+                has_seed = seed_dir.is_dir() and (seed_dir / "ft_model.pth").exists()
+                if not has_talknet and not has_vox and not has_seed:
                     continue
 
                 vid = entry.name
@@ -163,10 +175,15 @@ class ModelManager:
                 name = meta.get("name") or legacy.get("name") or vid
                 source = meta.get("source") or legacy.get("source") or root.name
 
-                is_singing = singer_p.exists() or bool(legacy.get("is_singing", False))
+                is_singing = singer_p.exists() or has_seed or bool(legacy.get("is_singing", False))
                 has_pitch_pred = (entry / "TalkNetDurs.nemo").exists() and (entry / "TalkNetPitch.nemo").exists()
                 has_hifigan = (entry / "hifiganmodel").exists()
-                voice_sr, voc_type = self._detect_voice_audio_spec(singer_p if singer_p.exists() else spect_p, meta)
+                if has_talknet:
+                    voice_sr, voc_type = self._detect_voice_audio_spec(singer_p if singer_p.exists() else spect_p, meta)
+                elif has_vox:
+                    voice_sr, voc_type = 48000, "voxcpm2"
+                else:
+                    voice_sr, voc_type = 44100, "seedvc_bigvgan_44k"
 
                 # Auto-detect sibling RVC .pth / .index inside voice folder unless overridden in meta
                 rvc_model = meta.get("rvc_model")
@@ -198,6 +215,11 @@ class ModelManager:
                         sample_rate=voice_sr,
                         vocoder_type=voc_type,
                         deletable=self._is_managed_path(entry, include_rvc=False),
+                        has_talknet=has_talknet,
+                        has_voxcpm2_lora=has_vox,
+                        voxcpm2_lora_dir=str(vox_dir) if has_vox else None,
+                        has_seedvc_v1_f0=has_seed,
+                        seedvc_v1_f0_dir=str(seed_dir) if has_seed else None,
                     )
                 )
 
@@ -249,8 +271,11 @@ class ModelManager:
             if not root.exists():
                 continue
             for pth in sorted(root.rglob("*.pth")):
-                # Ignore pretrained_v2 base training checkpoints if cached inside models
+                # Ignore pretrained_v2 base training checkpoints and non-RVC engine folders (Seed-VC / VoxCPM2)
                 if pth.name.lower().startswith(("f0g", "f0d", "g_", "d_")):
+                    continue
+                low_parts = {part.lower() for part in pth.parts}
+                if "seedvc_v1_f0" in low_parts or "voxcpm2_lora" in low_parts:
                     continue
                 key = str(pth.resolve())
                 if key in seen:

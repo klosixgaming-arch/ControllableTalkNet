@@ -40,7 +40,7 @@ from talknet2.training.dataset_prep import DatasetClip, DatasetProject, _is_hall
 
 @dataclass
 class TalkNetTrainConfig:
-    mode: str = "talknet_and_rvc"  # talknet_and_rvc | singer_and_rvc | rvc_only | talknet_only | singer_only
+    mode: str = "talknet_and_rvc"  # talknet_and_rvc | singer_and_rvc | rvc_only | talknet_only | singer_only | voxcpm2_lora | seedvc_v1_f0 | voxcpm2_and_seedvc
     preset: str = "standard"  # quick | standard | best | custom
     talknet_sample_rate: int = 22050  # 22050 (Clean Pretrained + 48k NovaSR/RVC) | 48000 (Native BigVGAN-48k)
     durs_epochs: int = 0
@@ -55,6 +55,11 @@ class TalkNetTrainConfig:
     rvc_epochs: int = 0
     rvc_batch_size: int = 0  # 0 = auto-safe
     rvc_pretrain: str = "titan"
+    voxcpm2_rank: int = 64
+    voxcpm2_steps: int = 0  # 0 = preset
+    voxcpm2_lr: float = 6e-5
+    voxcpm2_auto_tags: bool = True
+    seedvc_steps: int = 0  # 0 = preset
     resume: bool = False
     auto_stop: bool = True
     early_stop_patience: int = 0  # 0 = use preset convergence patience
@@ -69,6 +74,8 @@ PRESETS: dict[str, dict[str, int]] = {
         "rvc_epochs": 100,
         "patience": 25,
         "rvc_patience": 35,
+        "voxcpm2_steps": 300,
+        "seedvc_steps": 600,
     },
     "standard": {
         "durs_epochs": 80,
@@ -77,6 +84,8 @@ PRESETS: dict[str, dict[str, int]] = {
         "rvc_epochs": 250,
         "patience": 60,
         "rvc_patience": 60,
+        "voxcpm2_steps": 500,
+        "seedvc_steps": 1200,
     },
     "best": {
         "durs_epochs": 120,
@@ -85,6 +94,8 @@ PRESETS: dict[str, dict[str, int]] = {
         "rvc_epochs": 500,
         "patience": 100,
         "rvc_patience": 100,
+        "voxcpm2_steps": 700,
+        "seedvc_steps": 1800,
     },
 }
 
@@ -597,13 +608,20 @@ def _preflight_check(
     if not clips:
         raise RuntimeError("No enabled clips in dataset project. Upload and auto-slice audio (or use 1-Click Auto-Train) first.")
 
-    want_talknet = train_cfg.mode in ("talknet_and_rvc", "singer_and_rvc", "talknet_only", "singer_only")
-    if want_talknet:
+    needs_transcripts = train_cfg.mode in (
+        "talknet_and_rvc",
+        "singer_and_rvc",
+        "talknet_only",
+        "singer_only",
+        "voxcpm2_lora",
+        "voxcpm2_and_seedvc",
+    )
+    if needs_transcripts:
         valid_clips = [c for c in clips if c.text.strip()]
         if not valid_clips:
             raise RuntimeError(
-                "TalkNet training needs transcripts. Click Auto-Transcribe in Step 2 (or use 1-Click Auto-Train), "
-                "or switch mode to 'RVC v2 Only' if you don't have transcripts."
+                "This training mode needs transcripts. Click Auto-Transcribe in Step 2 (or use 1-Click Auto-Train), "
+                "or switch mode to 'RVC v2 Only' or 'Seed-VC V1 F0' if you don't have transcripts."
             )
 
 
@@ -710,6 +728,55 @@ def train_voice_pipeline(
     want_talknet = train_cfg.mode in ("talknet_and_rvc", "singer_and_rvc", "talknet_only", "singer_only")
     want_singer = train_cfg.mode in ("singer_and_rvc", "singer_only")
     want_rvc = train_cfg.mode in ("talknet_and_rvc", "singer_and_rvc", "rvc_only")
+    want_voxcpm2 = train_cfg.mode in ("voxcpm2_lora", "voxcpm2_and_seedvc")
+    want_seedvc = train_cfg.mode in ("seedvc_v1_f0", "voxcpm2_and_seedvc")
+
+    if want_voxcpm2 or want_seedvc:
+        from talknet2.engines import train_seedvc_v1_f0, train_voxcpm2_lora
+
+        def _engine_cb(stage: str, pct: float, msg: str, metrics: Optional[dict[str, Any]] = None) -> None:
+            extra: dict[str, Any] = {"progress": float(pct)}
+            if metrics:
+                extra["metrics"] = metrics
+            emit(stage, msg, **extra)
+
+        if want_voxcpm2:
+            v_steps = int(train_cfg.voxcpm2_steps) if int(train_cfg.voxcpm2_steps) > 0 else int(p_def.get("voxcpm2_steps", 500))
+            vox_res = train_voxcpm2_lora(
+                project=project,
+                voice_name=voice_name,
+                output_models_dir=output_models_dir,
+                device=dev,
+                cache_dir=cache_dir,
+                rank=int(train_cfg.voxcpm2_rank or 64),
+                max_steps=v_steps,
+                learning_rate=float(train_cfg.voxcpm2_lr or 6e-5),
+                auto_emotion_tags=bool(train_cfg.voxcpm2_auto_tags),
+                progress_cb=_engine_cb,
+                cancel_event=cancel_event,
+                stop_early_event=stop_early_event,
+            )
+            result_info.update(vox_res)
+
+        if want_seedvc:
+            s_steps = int(train_cfg.seedvc_steps) if int(train_cfg.seedvc_steps) > 0 else int(p_def.get("seedvc_steps", 1200))
+            existing_ckpt = out_voice_dir / "seedvc_v1_f0" / "ft_model.pth"
+            svc_res = train_seedvc_v1_f0(
+                project=project,
+                voice_name=voice_name,
+                output_models_dir=output_models_dir,
+                device=dev,
+                cache_dir=cache_dir,
+                max_steps=s_steps,
+                resume_ckpt=existing_ckpt if (train_cfg.resume and existing_ckpt.exists()) else None,
+                progress_cb=_engine_cb,
+                cancel_event=cancel_event,
+                stop_early_event=stop_early_event,
+            )
+            result_info.update(svc_res)
+
+        emit("complete", f"Training complete! Voice '{voice_name}' is ready to use.", progress=1.0)
+        return result_info
     is_48k = int(train_cfg.talknet_sample_rate) >= 44100
     target_talknet_sr = 48000 if is_48k else 22050
     result_info["sample_rate"] = target_talknet_sr
@@ -1240,8 +1307,15 @@ def auto_prepare_and_train(
         project.slice_all_raw(progress_cb=progress_cb)
         clips = project.load_clips()
 
-    want_talknet = train_cfg.mode in ("talknet_and_rvc", "singer_and_rvc", "talknet_only", "singer_only")
-    if want_talknet:
+    want_transcripts = train_cfg.mode in (
+        "talknet_and_rvc",
+        "singer_and_rvc",
+        "talknet_only",
+        "singer_only",
+        "voxcpm2_lora",
+        "voxcpm2_and_seedvc",
+    )
+    if want_transcripts:
         enabled = [c for c in clips if c.enabled]
         transcribed = [c for c in enabled if c.text.strip()]
         if not enabled or len(transcribed) < max(1, (len(enabled) + 1) // 2):

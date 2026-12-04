@@ -226,7 +226,13 @@ async function loadVoices() {
     ? state.voices
         .map((v) => {
           const srTag = (v.sample_rate || 22050) >= 44100 ? "48kHz" : "22kHz";
-          const tags = [srTag, v.is_singing ? "Singing" : "Speech", v.rvc_model ? "+RVC" : ""].filter(Boolean).join(" ");
+          const tags = [
+            srTag,
+            v.has_voxcpm2_lora ? "VoxCPM2" : "",
+            v.has_seedvc_v1_f0 ? "SeedVC-F0" : "",
+            v.is_singing ? "Singing" : "Speech",
+            v.rvc_model ? "+RVC" : "",
+          ].filter(Boolean).join(" ");
           return `<option value="${v.id}">${v.name} [${tags}]</option>`;
         })
         .join("")
@@ -269,13 +275,22 @@ function onVoiceSelected() {
   const is48k = (v.sample_rate || 22050) >= 44100;
   const badges = [];
   badges.push(is48k ? `<span class="badge badge-48k">48 kHz Native</span>` : `<span class="badge badge-22k">22.05 kHz</span>`);
+  if (v.has_voxcpm2_lora) badges.push(`<span class="badge badge-vox">VoxCPM2 LoRA</span>`);
+  if (v.has_seedvc_v1_f0) badges.push(`<span class="badge badge-seedvc">Seed-VC F0</span>`);
   if (v.is_singing) badges.push(`<span class="badge badge-sing">Singing</span>`);
   if (v.has_pitch_pred) badges.push(`<span class="badge badge-dra">Pitch Pred</span>`);
   if (v.rvc_model) badges.push(`<span class="badge badge-rvc">RVC Paired</span>`);
   $("#voice-badges").innerHTML = badges.join("");
   $("#voice-notes").textContent = v.notes || `Loaded from: ${v.path}`;
 
-  // Automatically enable RVC by default whenever the selected TalkNet voice has a paired RVC model
+  // If this voice lacks TalkNet .nemo weights, automatically select an available champion engine
+  if ($("#synth-engine") && v.has_talknet === false) {
+    if (v.has_voxcpm2_lora) $("#synth-engine").value = "voxcpm2";
+    else if (v.has_seedvc_v1_f0) $("#synth-engine").value = "seedvc_v1_f0";
+  }
+  updateEnginePanels(v);
+
+  // Automatically enable RVC by default whenever the selected voice has a paired RVC model
   if (v.rvc_model) {
     $("#rvc-select").value = "";
     $("#chk-rvc").checked = true;
@@ -294,14 +309,67 @@ function onVoiceSelected() {
     $("#lbl-shift").textContent = v.default_pitch_shift;
   }
 
-  // Debounced warm-preload on dropdown change (250ms) so arrow-key scrolling never thrashes VRAM
+  // Debounced warm-preload on dropdown change (only for TalkNet .nemo voices)
   clearTimeout(state.preloadTimer);
-  state.preloadTimer = setTimeout(() => {
-    fetch(`/api/voices/${encodeURIComponent(vid)}/preload`, { method: "POST" }).catch(() => {});
-  }, 250);
+  if (v.has_talknet !== false) {
+    state.preloadTimer = setTimeout(() => {
+      fetch(`/api/voices/${encodeURIComponent(vid)}/preload`, { method: "POST" }).catch(() => {});
+    }, 250);
+  }
+}
+
+function updateEnginePanels(voiceObj = null) {
+  const engSel = $("#synth-engine");
+  if (!engSel) return;
+  const eng = engSel.value || "talknet";
+  const v = voiceObj || state.voices.find((x) => x.id === $("#voice-select").value);
+  if ($("#voxcpm2-panel")) $("#voxcpm2-panel").classList.toggle("hidden", eng !== "voxcpm2");
+  if ($("#seedvc-panel")) $("#seedvc-panel").classList.toggle("hidden", eng !== "seedvc_v1_f0");
+  if ($("#chk-direct-rvc")) $("#chk-direct-rvc").checked = eng === "direct_rvc";
+  if ($("#ref-card")) {
+    const dimRef = (eng === "talknet" && $("#chk-dra").checked) || (eng === "voxcpm2" && $("#vox-mode")?.value !== "ref_clone" && $("#vox-mode")?.value !== "zero_shot");
+    $("#ref-card").style.opacity = dimRef ? "0.55" : "1";
+  }
+  if ($("#vox-status-hint")) {
+    $("#vox-status-hint").textContent = v && v.has_voxcpm2_lora
+      ? "Fine-tuned VoxCPM2 LoRA detected on this voice. Pair with RVC v2 ON for exact voice texture lock."
+      : "No trained VoxCPM2 LoRA on this voice yet (will run zero-shot or train one in the Train Voice tab).";
+  }
+  if ($("#seedvc-status-hint")) {
+    $("#seedvc-status-hint").textContent = v && v.has_seedvc_v1_f0
+      ? "Fine-tuned Seed-VC V1 44 kHz F0 + 22s super-prompt ready. Select Reference Audio in Panel 2 to convert singing or speech."
+      : "No fine-tuned Seed-VC V1 F0 model on this voice yet (train one in the Train Voice tab for best results).";
+  }
 }
 
 $("#voice-select").addEventListener("change", onVoiceSelected);
+if ($("#synth-engine")) {
+  $("#synth-engine").addEventListener("change", () => {
+    const eng = $("#synth-engine").value;
+    if (eng === "direct_rvc") {
+      $("#chk-rvc").checked = true;
+      $("#chk-dra").checked = false;
+    }
+    updateEnginePanels();
+  });
+}
+if ($("#vox-mode")) {
+  $("#vox-mode").addEventListener("change", () => updateEnginePanels());
+}
+if ($("#vox-style-presets")) {
+  $("#vox-style-presets").addEventListener("click", (e) => {
+    const btn = e.target.closest(".preset-pill");
+    if (!btn) return;
+    const style = btn.dataset.style || "";
+    if ($("#vox-style")) $("#vox-style").value = style;
+    if (style.includes("singing") && $("#vox-mode")) {
+      $("#vox-mode").value = "singing_prompt";
+    } else if (style && $("#vox-mode") && $("#vox-mode").value === "pure_lora") {
+      $("#vox-mode").value = "style_lora";
+    }
+    updateEnginePanels();
+  });
+}
 if ($("#batch-voice")) {
   $("#batch-voice").addEventListener("change", () => {
     const bv = state.voices.find((x) => x.id === $("#batch-voice").value);
@@ -311,20 +379,32 @@ if ($("#batch-voice")) {
 $("#btn-refresh-voices").addEventListener("click", () => { loadVoices(); loadRvcModels(); });
 $("#chk-dra").addEventListener("change", (e) => {
   if (e.target.checked && $("#chk-direct-rvc")) $("#chk-direct-rvc").checked = false;
-  $("#ref-card").style.opacity = e.target.checked ? "0.45" : "1";
+  if (e.target.checked && $("#synth-engine") && $("#synth-engine").value === "direct_rvc") {
+    $("#synth-engine").value = "talknet";
+  }
+  updateEnginePanels();
 });
 if ($("#chk-direct-rvc")) {
   $("#chk-direct-rvc").addEventListener("change", (e) => {
     if (e.target.checked) {
       $("#chk-rvc").checked = true;
       $("#chk-dra").checked = false;
-      $("#ref-card").style.opacity = "1";
+      if ($("#synth-engine")) $("#synth-engine").value = "direct_rvc";
+    } else if ($("#synth-engine") && $("#synth-engine").value === "direct_rvc") {
+      $("#synth-engine").value = "talknet";
     }
+    updateEnginePanels();
   });
 }
 if ($("#chk-rvc")) {
   $("#chk-rvc").addEventListener("change", (e) => {
-    if (!e.target.checked && $("#chk-direct-rvc")) $("#chk-direct-rvc").checked = false;
+    if (!e.target.checked && $("#chk-direct-rvc")) {
+      $("#chk-direct-rvc").checked = false;
+      if ($("#synth-engine") && $("#synth-engine").value === "direct_rvc") {
+        $("#synth-engine").value = "talknet";
+        updateEnginePanels();
+      }
+    }
   });
 }
 
@@ -676,6 +756,11 @@ function updateAutotunePreview() {
   ["#rng-rvc-key", "#lbl-rvc-key", -1],
   ["#rng-rvc-cons", "#lbl-rvc-cons", 2],
   ["#rng-rvc-refblend", "#lbl-rvc-refblend", 2],
+  ["#rng-vox-steps", "#lbl-vox-steps", -1],
+  ["#rng-vox-cfg", "#lbl-vox-cfg", 1],
+  ["#rng-seedvc-steps", "#lbl-seedvc-steps", -1],
+  ["#rng-seedvc-cfg", "#lbl-seedvc-cfg", 2],
+  ["#rng-seedvc-len", "#lbl-seedvc-len", 2],
 ].forEach(([rng, lbl, dec]) => {
   const el = $(rng);
   if (!el) return;
@@ -691,23 +776,37 @@ async function doGenerate() {
   const voice_id = $("#voice-select").value;
   const transcript = $("#transcript").value.trim();
   const disable_reference = $("#chk-dra").checked;
-  const direct_rvc = !!($("#chk-direct-rvc") && $("#chk-direct-rvc").checked);
-  if (!direct_rvc && !voice_id) return alert("Select a voice first.");
-  if (direct_rvc && !voice_id && !$("#rvc-select").value) return alert("Select a voice with paired RVC or choose an RVC .pth model.");
-  if (!direct_rvc && !transcript) return alert("Enter a transcript.");
-  if (direct_rvc && !state.refPath) return alert("Direct RVC requires selecting or uploading Reference Audio first.");
-  if (!disable_reference && !state.refPath) return alert("Select/upload reference audio, or enable Text-Only (DRA).");
+  const engine = $("#synth-engine")?.value || ($("#chk-direct-rvc")?.checked ? "direct_rvc" : "talknet");
+  const direct_rvc = engine === "direct_rvc" || !!($("#chk-direct-rvc") && $("#chk-direct-rvc").checked);
+
+  if (engine === "direct_rvc") {
+    if (!voice_id && !$("#rvc-select").value) return alert("Select a voice with paired RVC or choose an RVC .pth model.");
+    if (!state.refPath) return alert("Direct RVC requires selecting or uploading Reference Audio first.");
+  } else if (engine === "voxcpm2") {
+    if (!transcript) return alert("Enter a transcript or lyrics for VoxCPM2.");
+  } else if (engine === "seedvc_v1_f0") {
+    if (!voice_id) return alert("Select a voice first.");
+    if (!state.refPath) return alert("Seed-VC V1 44 kHz F0 requires selecting or uploading Reference Audio first.");
+  } else {
+    if (!voice_id) return alert("Select a voice first.");
+    if (!transcript) return alert("Enter a transcript.");
+    if (!disable_reference && !state.refPath) return alert("Select/upload reference audio, or enable Text-Only (DRA).");
+  }
 
   const btn = $("#btn-generate");
   btn.disabled = true;
-  btn.textContent = direct_rvc ? "Converting via Direct RVC..." : "Generating...";
+  if (engine === "direct_rvc") btn.textContent = "Converting via Direct RVC...";
+  else if (engine === "voxcpm2") btn.textContent = "Synthesizing with VoxCPM2 (48 kHz)...";
+  else if (engine === "seedvc_v1_f0") btn.textContent = "Converting with Seed-VC V1 44 kHz F0...";
+  else btn.textContent = "Generating...";
   try {
     const payload = {
       voice_id: voice_id || "",
       transcript,
-      reference_audio_path: disable_reference && !direct_rvc ? null : state.refPath,
-      disable_reference: direct_rvc ? false : disable_reference,
+      reference_audio_path: (engine === "talknet" && disable_reference) ? null : state.refPath,
+      disable_reference: engine === "talknet" ? disable_reference : false,
       direct_rvc,
+      engine,
       pitch_shift_semitones: parseFloat($("#rng-shift").value),
       speed: parseFloat($("#num-speed").value || "1.0"),
       pitch_extractor: $("#pitch-extractor").value,
@@ -736,6 +835,20 @@ async function doGenerate() {
         f0_lock: $("#chk-rvc-f0lock").checked,
         consonant_clarity: parseFloat($("#rng-rvc-cons")?.value || "0"),
         ref_blend: parseFloat($("#rng-rvc-refblend")?.value || "0"),
+      },
+      voxcpm2: {
+        mode: $("#vox-mode")?.value || "prompt_lora",
+        style_prompt: ($("#vox-style")?.value || "").trim(),
+        cfg_value: parseFloat($("#rng-vox-cfg")?.value || "2.0"),
+        inference_timesteps: parseInt($("#rng-vox-steps")?.value || "25", 10),
+        seed: parseInt($("#num-vox-seed")?.value || "-1", 10),
+      },
+      seedvc: {
+        auto_f0_adjust: $("#chk-seedvc-autof0") ? $("#chk-seedvc-autof0").checked : true,
+        diffusion_steps: parseInt($("#rng-seedvc-steps")?.value || "45", 10),
+        inference_cfg_rate: parseFloat($("#rng-seedvc-cfg")?.value || "0.7"),
+        length_adjust: parseFloat($("#rng-seedvc-len")?.value || "1.0"),
+        semi_tone_shift: Math.round(parseFloat($("#rng-shift").value || "0")),
       },
       output_format: $("#out-format").value,
       output_sample_rate: $("#out-sr").value ? parseInt($("#out-sr").value, 10) : null,
@@ -1118,9 +1231,10 @@ function updateTrainStepper(stats) {
   s2.classList.toggle("done", !!stats.ready_for_rvc || stats.enabled_clips > 0);
   s2.lastElementChild.textContent = stats.enabled_clips > 0 ? `${stats.enabled_clips} (${stats.total_minutes}m)` : "Not sliced";
 
-  const needsTxt = ($("#train-mode")?.value || "talknet_and_rvc") !== "rvc_only";
+  const tMode = $("#train-mode")?.value || "talknet_and_rvc";
+  const needsTxt = tMode !== "rvc_only" && tMode !== "seedvc_v1_f0";
   s3.classList.toggle("done", !needsTxt || !!stats.ready_for_talknet);
-  s3.lastElementChild.textContent = !needsTxt ? "Skipped (RVC)" : (stats.transcribed_clips > 0 ? `${stats.transcribed_clips}/${stats.enabled_clips}` : "Not transcribed");
+  s3.lastElementChild.textContent = !needsTxt ? "Skipped (Audio-Only)" : (stats.transcribed_clips > 0 ? `${stats.transcribed_clips}/${stats.enabled_clips}` : "Not transcribed");
 
   s4.classList.toggle("done", stats.total_seconds >= 60);
   s4.lastElementChild.textContent = stats.quality_tier || "--";
@@ -1253,6 +1367,10 @@ function buildTrainRequestBody(name) {
     rvc_sample_rate: parseInt($("#train-rvc-sr").value || "48000", 10),
     rvc_batch_size: parseInt($("#train-rvc-batch").value || "0", 10),
     rvc_pretrain: $("#train-rvc-pretrain")?.value || "titan",
+    voxcpm2_rank: parseInt($("#train-vox-rank")?.value || "64", 10),
+    voxcpm2_steps: parseInt($("#train-vox-steps")?.value || "0", 10),
+    voxcpm2_auto_tags: $("#train-vox-autotags") ? $("#train-vox-autotags").checked : true,
+    seedvc_steps: parseInt($("#train-seedvc-steps")?.value || "0", 10),
     train_device: $("#train-device")?.value || "same",
   };
 }
@@ -1648,7 +1766,7 @@ function renderModelsTable() {
       (v) => `
     <tr>
       <td><input type="text" class="input m-name" data-id="${v.id}" value="${v.name.replace(/"/g, "&quot;")}" /></td>
-      <td>${(v.sample_rate || 22050) >= 44100 ? '<span class="badge badge-48k">48 kHz</span> ' : '<span class="badge badge-22k">22.05 kHz</span> '}${v.is_singing ? '<span class="badge badge-sing">Singing</span> ' : ""}${v.has_pitch_pred ? '<span class="badge badge-dra">DRA</span> ' : ""}${v.rvc_model ? '<span class="badge badge-rvc">RVC</span>' : ""}</td>
+      <td>${(v.sample_rate || 22050) >= 44100 ? '<span class="badge badge-48k">48 kHz</span> ' : '<span class="badge badge-22k">22.05 kHz</span> '}${v.has_voxcpm2_lora ? '<span class="badge badge-vox">VoxCPM2</span> ' : ""}${v.has_seedvc_v1_f0 ? '<span class="badge badge-seedvc">Seed-VC F0</span> ' : ""}${v.is_singing ? '<span class="badge badge-sing">Singing</span> ' : ""}${v.has_pitch_pred ? '<span class="badge badge-dra">DRA</span> ' : ""}${v.rvc_model ? '<span class="badge badge-rvc">RVC</span>' : ""}</td>
       <td>
         <select class="input m-rvc" data-id="${v.id}">
           <option value="">None</option>

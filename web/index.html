@@ -20,7 +20,7 @@
       <span class="brand-logo">CTN</span>
       <div>
         <h1>ControllableTalkNet <span>2.0</span></h1>
-        <p class="subtitle">Cross-Vendor TalkNet + Singing Autotune + RVC v2</p>
+        <p class="subtitle">VoxCPM2 48 kHz LoRA + Seed-VC V1 F0 Singing + TalkNet + RVC v2</p>
       </div>
     </div>
     <nav class="tabs" id="main-tabs">
@@ -59,6 +59,78 @@
               <select id="voice-select" class="input grow"></select>
               <button id="btn-refresh-voices" class="btn btn-ghost btn-sm" title="Rescan models">Refresh</button>
             </div>
+            <div class="field-row mt-sm">
+              <label class="grow">Synthesis Engine
+                <select id="synth-engine" class="input">
+                  <option value="talknet" selected>TalkNet 2.0 (Classic / Frozen / Singer)</option>
+                  <option value="voxcpm2">VoxCPM2 LoRA (48 kHz Acting / Speech / Rap / Singing)</option>
+                  <option value="seedvc_v1_f0">Seed-VC V1 44 kHz F0 (Melody-Locked Singing &amp; Dubbing)</option>
+                  <option value="direct_rvc">Direct RVC (Skip TalkNet, Cleanest on Ref Audio)</option>
+                </select>
+              </label>
+            </div>
+
+            <!-- Context-sensitive VoxCPM2 LoRA Options -->
+            <div id="voxcpm2-panel" class="engine-drawer hidden">
+              <div class="compact-grid">
+                <label>VoxCPM2 Mode
+                  <select id="vox-mode" class="input">
+                    <option value="prompt_lora" selected>Prompt + LoRA (Best Natural Speech)</option>
+                    <option value="style_lora">Style Control + Pure LoRA</option>
+                    <option value="singing_prompt">Singing Prompt + LoRA (Melodic)</option>
+                    <option value="pure_lora">Pure LoRA (No Prompt)</option>
+                    <option value="ref_clone">Ref Audio Clone + LoRA</option>
+                    <option value="zero_shot">Zero-Shot VoxCPM2 (No LoRA)</option>
+                  </select>
+                </label>
+                <label class="slider-field">
+                  <span class="slider-head"><span>Diffusion Steps</span><b id="lbl-vox-steps">25</b></span>
+                  <input type="range" id="rng-vox-steps" min="10" max="40" step="1" value="25" />
+                </label>
+                <label class="slider-field">
+                  <span class="slider-head"><span>CFG Scale</span><b id="lbl-vox-cfg">2.0</b></span>
+                  <input type="range" id="rng-vox-cfg" min="1.0" max="3.5" step="0.1" value="2.0" />
+                </label>
+                <label>Seed (-1 = Random)
+                  <input type="number" id="num-vox-seed" class="input" value="-1" min="-1" max="999999" />
+                </label>
+              </div>
+              <label class="mt-sm">Style / Emotion Tag (Optional)
+                <input type="text" id="vox-style" class="input" placeholder="e.g. (energetic, confident, sassy female voice) or (singing, melodic pop vocals)" />
+              </label>
+              <div class="preset-pills" id="vox-style-presets">
+                <button type="button" class="preset-pill" data-style="">None</button>
+                <button type="button" class="preset-pill" data-style="(energetic, confident, sassy female voice)">Sassy &amp; Confident</button>
+                <button type="button" class="preset-pill" data-style="(angry, scolding, sassy female voice)">Angry</button>
+                <button type="button" class="preset-pill" data-style="(excited, expressive, playful female voice)">Hyped / Playful</button>
+                <button type="button" class="preset-pill" data-style="(melodic rap singing, confident rhythmic female vocals)">Rap Flow</button>
+                <button type="button" class="preset-pill" data-style="(singing, powerful belted melodic pop female vocals)">Belted Singing</button>
+              </div>
+              <p class="hint" id="vox-status-hint">Tip: Pair with RVC v2 Enhancement ON for exact voice texture lock.</p>
+            </div>
+
+            <!-- Context-sensitive Seed-VC V1 44 kHz F0 Options -->
+            <div id="seedvc-panel" class="engine-drawer hidden">
+              <div class="compact-grid">
+                <label class="slider-field">
+                  <span class="slider-head"><span>Diffusion Steps</span><b id="lbl-seedvc-steps">45</b></span>
+                  <input type="range" id="rng-seedvc-steps" min="15" max="60" step="5" value="45" />
+                </label>
+                <label class="slider-field">
+                  <span class="slider-head"><span>CFG Rate</span><b id="lbl-seedvc-cfg">0.70</b></span>
+                  <input type="range" id="rng-seedvc-cfg" min="0.3" max="1.0" step="0.05" value="0.7" />
+                </label>
+                <label class="slider-field">
+                  <span class="slider-head"><span>Length Adjust</span><b id="lbl-seedvc-len">1.00</b></span>
+                  <input type="range" id="rng-seedvc-len" min="0.75" max="1.35" step="0.05" value="1.0" />
+                </label>
+              </div>
+              <div class="inline-checks mt-sm">
+                <label class="check strong"><input type="checkbox" id="chk-seedvc-autof0" checked /> Auto-Adjust F0 Pitch to Voice Range (Recommended)</label>
+              </div>
+              <p class="hint" id="seedvc-status-hint">Select or upload Reference Audio in Panel 2. Uses voice's fine-tuned 44.1 kHz F0 model + 22s super-prompt automatically.</p>
+            </div>
+
             <div class="inline-checks mt-sm">
               <label class="check"><input type="checkbox" id="chk-dra" /> Text-Only / No Reference (DRA)</label>
               <label class="field-inline">Speed <input type="number" id="num-speed" value="1.0" min="0.5" max="2.0" step="0.05" class="input input-sm" /></label>
@@ -312,8 +384,11 @@
           <div class="controls-grid mt-md">
             <label>Training Mode
               <select id="train-mode" class="input">
-                <option value="talknet_and_rvc" selected>TalkNet + RVC v2 (Best All-Around Voice)</option>
-                <option value="singer_and_rvc">TalkNetSinger + RVC v2 (Best for Singing)</option>
+                <option value="voxcpm2_and_seedvc">VoxCPM2 LoRA + Seed-VC V1 F0 (Recommended Studio Pair)</option>
+                <option value="voxcpm2_lora">VoxCPM2 LoRA Only (48 kHz Acting / Speech / Rap / Singing)</option>
+                <option value="seedvc_v1_f0">Seed-VC V1 44 kHz F0 Only (Melody-Locked Singing, No Transcripts)</option>
+                <option value="talknet_and_rvc" selected>TalkNet + RVC v2 (Classic Voice + RVC)</option>
+                <option value="singer_and_rvc">TalkNetSinger + RVC v2 (Classic Singing)</option>
                 <option value="rvc_only">RVC v2 Only (Fastest, No Transcripts Needed)</option>
                 <option value="talknet_only">TalkNet Only (.nemo)</option>
                 <option value="singer_only">TalkNetSinger Only (.nemo)</option>
@@ -459,8 +534,26 @@
                 RVC Batch Size (0 = Auto)
                 <input type="number" id="train-rvc-batch" class="input" value="0" min="0" max="32" />
               </label>
+              <label title="LoRA rank for VoxCPM2 fine-tuning (64 recommended for expressive acting and singing).">
+                VoxCPM2 LoRA Rank
+                <select id="train-vox-rank" class="input">
+                  <option value="32">32 (Lighter / Fast)</option>
+                  <option value="64" selected>64 (Expressive / Singing - Recommended)</option>
+                </select>
+              </label>
+              <label title="0 uses preset (Quick=300, Standard=500, Best=700).">
+                VoxCPM2 LoRA Steps (0 = Preset)
+                <input type="number" id="train-vox-steps" class="input" value="0" min="0" max="2000" />
+              </label>
+              <label title="0 uses preset (Quick=600, Standard=1200, Best=1800).">
+                Seed-VC V1 F0 Steps (0 = Preset)
+                <input type="number" id="train-seedvc-steps" class="input" value="0" min="0" max="4000" />
+              </label>
             </div>
-            <label class="check mt-sm"><input type="checkbox" id="train-auto-stop" checked /> Auto-Stop on Convergence &amp; Restore Best Checkpoint</label>
+            <div class="inline-checks mt-sm">
+              <label class="check"><input type="checkbox" id="train-auto-stop" checked /> Auto-Stop on Convergence &amp; Restore Best Checkpoint</label>
+              <label class="check"><input type="checkbox" id="train-vox-autotags" checked /> Auto Emotion-Tag Clips for VoxCPM2 Style Control</label>
+            </div>
             <div class="field-row wrap mt-md">
               <button id="btn-train-start" class="btn btn-primary btn-lg">Start Training (Using Clips Above)</button>
             </div>

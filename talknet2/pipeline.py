@@ -26,6 +26,7 @@ from talknet2.audio.io import hash_audio_array, load_audio, normalize_loudness, 
 from talknet2.audio.pitch import PitchExtractor, PitchResult
 from talknet2.config import ROOT_DIR, AppConfig
 from talknet2.device import empty_cache, get_system_info, select_device
+from talknet2.engines import SeedVCEngine, SeedVCSettings, VoxCPM2Engine, VoxCPM2Settings
 from talknet2.model_manager import ModelManager, VoiceModelInfo
 from talknet2.models.aligner import (
     QuartzNetAligner,
@@ -87,6 +88,7 @@ class SynthesisRequest:
     reference_audio_path: Optional[str] = None
     disable_reference: bool = False  # dra
     direct_rvc: bool = False  # skip TalkNet completely and convert Reference Audio directly via RVC v2
+    engine: str = "talknet"  # talknet | direct_rvc | voxcpm2 | seedvc_v1_f0
     pitch_shift_semitones: float = 0.0
     speed: float = 1.0  # applies to dra mode or duration scaling
     pitch_extractor: str = "rmvpe"  # rmvpe | fcpe | torchcrepe | legacy
@@ -100,6 +102,8 @@ class SynthesisRequest:
     denoise_strength: float = 35.0
     normalize_output: bool = True
     rvc: RVCSettings = field(default_factory=RVCSettings)
+    voxcpm2: VoxCPM2Settings = field(default_factory=VoxCPM2Settings)
+    seedvc: SeedVCSettings = field(default_factory=SeedVCSettings)
     output_format: str = "wav"  # wav | flac | mp3
     output_sample_rate: Optional[int] = None  # optional resample on export
 
@@ -140,6 +144,8 @@ class ControllableTalkNet2:
         self._srec: Optional[SpectrogramReconstructor] = None
         self._rvc_engine: Optional[RVCEngine] = None
         self._whisper: Optional[WhisperTranscriber] = None
+        self._voxcpm2_engine: Optional[VoxCPM2Engine] = None
+        self._seedvc_engine: Optional[SeedVCEngine] = None
 
         # LRU voice bundle cache + feature caches
         self._voice_cache: OrderedDict[str, LoadedVoiceBundle] = OrderedDict()
@@ -179,6 +185,31 @@ class ControllableTalkNet2:
                     cache_dir=self.config.cache_dir,
                 )
             return self._rvc_engine
+
+    def get_voxcpm2_engine(self) -> VoxCPM2Engine:
+        with self._lock:
+            if self._seedvc_engine is not None:
+                self._seedvc_engine.unload()
+            if self._voxcpm2_engine is None:
+                self._voxcpm2_engine = VoxCPM2Engine(device=self.device, cache_dir=self.config.cache_dir)
+            return self._voxcpm2_engine
+
+    def get_seedvc_engine(self) -> SeedVCEngine:
+        with self._lock:
+            if self._voxcpm2_engine is not None:
+                self._voxcpm2_engine.unload()
+            if self._seedvc_engine is None:
+                self._seedvc_engine = SeedVCEngine(device=self.device, cache_dir=self.config.cache_dir)
+            return self._seedvc_engine
+
+    def unload_aux_engines(self) -> None:
+        """Release isolated VoxCPM2 and Seed-VC worker processes to free GPU VRAM cleanly."""
+        with self._lock:
+            if self._voxcpm2_engine is not None:
+                self._voxcpm2_engine.unload()
+            if self._seedvc_engine is not None:
+                self._seedvc_engine.unload()
+            empty_cache(self.device)
 
     def get_whisper(self) -> WhisperTranscriber:
         with self._lock:
@@ -571,13 +602,251 @@ class ControllableTalkNet2:
             frame_rate_hz=100.0,
         )
 
+    def _maybe_apply_rvc_postpass(
+        self,
+        audio: np.ndarray,
+        sr: int,
+        req: SynthesisRequest,
+        info: Optional[VoiceModelInfo],
+        timings: dict[str, float],
+    ) -> tuple[np.ndarray, int, bool, RVCSettings]:
+        rvc_settings = RVCSettings(**asdict(req.rvc))
+        if not rvc_settings.enabled:
+            return audio, sr, False, rvc_settings
+        if not rvc_settings.model_path and info is not None and info.rvc_model:
+            rvc_settings.model_path = info.rvc_model
+            if not rvc_settings.index_path and info.rvc_index:
+                rvc_settings.index_path = info.rvc_index
+        if not rvc_settings.model_path:
+            return audio, sr, False, rvc_settings
+        # On high-clarity VoxCPM2 / Seed-VC outputs, do not smear with external ref blending
+        rvc_settings.consonant_clarity = 0.0
+        rvc_settings.ref_blend = 0.0
+        t0 = time.perf_counter()
+        out_audio, out_sr = self.get_rvc_engine().convert(audio, sr, rvc_settings)
+        timings["rvc"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        return out_audio, out_sr, True, rvc_settings
+
+    def _generate_voxcpm2(
+        self,
+        req: SynthesisRequest,
+        timings: dict[str, float],
+        t_total: float,
+        save_history: bool,
+    ) -> SynthesisResult:
+        if not req.transcript or not req.transcript.strip():
+            raise ValueError("Transcript cannot be empty for VoxCPM2.")
+        info = self.models.get_voice(req.voice_id) if req.voice_id else None
+        lora_dir = Path(info.voxcpm2_lora_dir) if (info and info.voxcpm2_lora_dir) else None
+
+        def_wav: Optional[Path] = None
+        def_txt: Optional[str] = None
+        sing_wav: Optional[Path] = None
+        sing_txt: Optional[str] = None
+        if lora_dir and lora_dir.is_dir():
+            p = lora_dir / "default_prompt.wav"
+            pt = lora_dir / "default_prompt.txt"
+            if p.exists():
+                def_wav = p
+            if pt.exists():
+                def_txt = pt.read_text(encoding="utf-8").strip()
+            sp = lora_dir / "singing_prompt.wav"
+            spt = lora_dir / "singing_prompt.txt"
+            if sp.exists():
+                sing_wav = sp
+            if spt.exists():
+                sing_txt = spt.read_text(encoding="utf-8").strip()
+
+        t0 = time.perf_counter()
+        audio, native_sr = self.get_voxcpm2_engine().synthesize(
+            text=req.transcript,
+            settings=req.voxcpm2,
+            lora_dir=lora_dir,
+            default_prompt_wav=def_wav,
+            default_prompt_text=def_txt,
+            singing_prompt_wav=sing_wav,
+            singing_prompt_text=sing_txt,
+            reference_audio_path=req.reference_audio_path,
+        )
+        timings["voxcpm2"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        audio, out_sr, used_rvc, rvc_settings = self._maybe_apply_rvc_postpass(
+            audio, native_sr, req, info, timings
+        )
+        if req.normalize_output:
+            audio = normalize_loudness(audio, target_peak_db=-1.0)
+        timings["total"] = round((time.perf_counter() - t_total) * 1000.0, 1)
+
+        base_name = info.name if info else (req.voice_id or "VoxCPM2")
+        tag_mode = req.voxcpm2.mode or "prompt_lora"
+        arpa = f"(VoxCPM2 48 kHz | mode={tag_mode}{' | +RVC' if used_rvc else ''})"
+        out_id = f"{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        out_path_str = ""
+        if save_history:
+            out_dir = Path(self.config.outputs_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ext = req.output_format.lower().lstrip(".")
+            out_bytes, _ = save_audio_bytes(audio, out_sr, fmt=ext, target_sr=req.output_sample_rate)
+            out_file = out_dir / f"{out_id}.{ext}"
+            out_file.write_bytes(out_bytes)
+            out_path_str = str(out_file)
+            meta = {
+                "id": out_id,
+                "timestamp": int(time.time()),
+                "voice_id": req.voice_id or base_name,
+                "voice_name": f"{base_name} (VoxCPM2{' + RVC' if used_rvc else ''})",
+                "transcript": req.transcript.strip(),
+                "arpa": arpa,
+                "filename": out_file.name,
+                "sample_rate": req.output_sample_rate or out_sr,
+                "native_sample_rate": native_sr,
+                "duration_sec": round(len(audio) / float(out_sr), 2),
+                "timings_ms": timings,
+                "used_rvc": used_rvc,
+                "settings": {
+                    "engine": "voxcpm2",
+                    "voice_id": req.voice_id,
+                    "transcript": req.transcript,
+                    "reference_audio_path": req.reference_audio_path,
+                    "voxcpm2": asdict(req.voxcpm2),
+                    "rvc": asdict(rvc_settings),
+                },
+            }
+            (out_dir / f"{out_id}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        return SynthesisResult(
+            id=out_id,
+            audio=audio,
+            sample_rate=out_sr,
+            arpa=arpa,
+            timings_ms=timings,
+            detected_key=None,
+            detected_scale=None,
+            align_score=None,
+            f0_used_hz=[],
+            output_path=out_path_str,
+            used_rvc=used_rvc,
+            native_sample_rate=native_sr,
+            frame_rate_hz=100.0,
+        )
+
+    def _generate_seedvc_v1_f0(
+        self,
+        req: SynthesisRequest,
+        timings: dict[str, float],
+        t_total: float,
+        save_history: bool,
+    ) -> SynthesisResult:
+        if not req.reference_audio_path or not Path(req.reference_audio_path).exists():
+            raise ValueError("Seed-VC V1 44 kHz F0 requires selecting or uploading Reference Audio first.")
+        info = self.models.get_voice(req.voice_id) if req.voice_id else None
+        seed_dir = Path(info.seedvc_v1_f0_dir) if (info and info.seedvc_v1_f0_dir) else None
+        ckpt_p = (seed_dir / "ft_model.pth") if (seed_dir and (seed_dir / "ft_model.pth").exists()) else None
+        cfg_p = (seed_dir / "config.yml") if (seed_dir and (seed_dir / "config.yml").exists()) else None
+
+        target_wav: Optional[Path] = None
+        if req.seedvc.target_prompt_path and Path(req.seedvc.target_prompt_path).exists():
+            target_wav = Path(req.seedvc.target_prompt_path)
+        elif seed_dir and (seed_dir / "target_prompt.wav").exists():
+            target_wav = seed_dir / "target_prompt.wav"
+        elif info and info.voxcpm2_lora_dir and (Path(info.voxcpm2_lora_dir) / "default_prompt.wav").exists():
+            target_wav = Path(info.voxcpm2_lora_dir) / "default_prompt.wav"
+        if target_wav is None:
+            raise ValueError(
+                "No target voice prompt found for Seed-VC V1 F0. Train Seed-VC V1 F0 on this voice first."
+            )
+
+        svc = SeedVCSettings(**asdict(req.seedvc))
+        if req.pitch_shift_semitones != 0.0 and svc.semi_tone_shift == 0:
+            svc.semi_tone_shift = int(round(float(req.pitch_shift_semitones)))
+
+        t0 = time.perf_counter()
+        audio, native_sr = self.get_seedvc_engine().convert(
+            source_wav=req.reference_audio_path,
+            target_wav=target_wav,
+            settings=svc,
+            ckpt_path=ckpt_p,
+            cfg_path=cfg_p,
+        )
+        timings["seedvc_v1_f0"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        audio, out_sr, used_rvc, rvc_settings = self._maybe_apply_rvc_postpass(
+            audio, native_sr, req, info, timings
+        )
+        if req.normalize_output:
+            audio = normalize_loudness(audio, target_peak_db=-1.0)
+        timings["total"] = round((time.perf_counter() - t_total) * 1000.0, 1)
+
+        base_name = info.name if info else (req.voice_id or "Seed-VC V1 F0")
+        ft_label = "FT" if ckpt_p else "Zero-Shot"
+        arpa = f"(Seed-VC V1 44 kHz F0 {ft_label} | steps={svc.diffusion_steps} | autoF0={svc.auto_f0_adjust}{' | +RVC' if used_rvc else ''})"
+        transcript_label = (req.transcript or "").strip() or f"Seed-VC V1 F0 <- {Path(req.reference_audio_path).name}"
+        out_id = f"{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        out_path_str = ""
+        if save_history:
+            out_dir = Path(self.config.outputs_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ext = req.output_format.lower().lstrip(".")
+            out_bytes, _ = save_audio_bytes(audio, out_sr, fmt=ext, target_sr=req.output_sample_rate)
+            out_file = out_dir / f"{out_id}.{ext}"
+            out_file.write_bytes(out_bytes)
+            out_path_str = str(out_file)
+            meta = {
+                "id": out_id,
+                "timestamp": int(time.time()),
+                "voice_id": req.voice_id or base_name,
+                "voice_name": f"{base_name} (Seed-VC F0{' + RVC' if used_rvc else ''})",
+                "transcript": transcript_label,
+                "arpa": arpa,
+                "filename": out_file.name,
+                "sample_rate": req.output_sample_rate or out_sr,
+                "native_sample_rate": native_sr,
+                "duration_sec": round(len(audio) / float(out_sr), 2),
+                "timings_ms": timings,
+                "used_rvc": used_rvc,
+                "settings": {
+                    "engine": "seedvc_v1_f0",
+                    "voice_id": req.voice_id,
+                    "transcript": req.transcript,
+                    "reference_audio_path": req.reference_audio_path,
+                    "pitch_shift_semitones": req.pitch_shift_semitones,
+                    "seedvc": asdict(svc),
+                    "rvc": asdict(rvc_settings),
+                },
+            }
+            (out_dir / f"{out_id}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        if save_history and req.reference_audio_path and (req.transcript or "").strip():
+            self.save_reference_transcript(req.reference_audio_path, req.transcript)
+
+        return SynthesisResult(
+            id=out_id,
+            audio=audio,
+            sample_rate=out_sr,
+            arpa=arpa,
+            timings_ms=timings,
+            detected_key=None,
+            detected_scale=None,
+            align_score=None,
+            f0_used_hz=[],
+            output_path=out_path_str,
+            used_rvc=used_rvc,
+            native_sample_rate=native_sr,
+            frame_rate_hz=100.0,
+        )
+
     def generate(self, req: SynthesisRequest, save_history: bool = True) -> SynthesisResult:
         """Run full ControllableTalkNet 2.0 synthesis pipeline with detailed stage timings."""
         timings: dict[str, float] = {}
         t_total = time.perf_counter()
 
-        if req.direct_rvc:
+        eng_mode = (req.engine or "talknet").strip().lower()
+        if req.direct_rvc or eng_mode == "direct_rvc":
             return self._generate_direct_rvc(req, timings, t_total, save_history)
+        if eng_mode == "voxcpm2":
+            return self._generate_voxcpm2(req, timings, t_total, save_history)
+        if eng_mode == "seedvc_v1_f0":
+            return self._generate_seedvc_v1_f0(req, timings, t_total, save_history)
 
         if not req.transcript or not req.transcript.strip():
             raise ValueError("Transcript cannot be empty.")

@@ -312,6 +312,18 @@ input[type="range"] { width: 100%; accent-color: var(--accent-2); }
 .badge-48k { color: var(--badge-48k); border-color: rgba(56, 189, 248, 0.55); background: var(--badge-48k-bg); }
 .badge-22k { color: var(--badge-22k); border-color: rgba(148, 163, 184, 0.4); }
 .badge-flag { color: var(--badge-flag); border-color: rgba(251, 191, 36, 0.45); }
+.badge-vox { color: #c084fc; border-color: rgba(192, 132, 252, 0.55); background: rgba(192, 132, 252, 0.1); }
+.badge-seedvc { color: #34d399; border-color: rgba(52, 211, 153, 0.55); background: rgba(52, 211, 153, 0.1); }
+.engine-drawer {
+  margin-top: 8px; padding: 10px; border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.preset-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.preset-pill {
+  font-size: 11px; padding: 3px 9px; border-radius: 999px; cursor: pointer;
+  background: var(--surface); border: 1px solid var(--border); color: var(--text);
+}
+.preset-pill:hover { border-color: var(--accent-2); color: var(--accent-2); }
 
 .pill {
   font-size: 12px; padding: 4px 10px; border-radius: 999px;
