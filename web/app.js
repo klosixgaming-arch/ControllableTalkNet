@@ -761,6 +761,19 @@ async function loadHistory() {
   renderHistoryList();
 }
 
+function formatHistoryTime(ts) {
+  if (!ts) return "--";
+  const d = new Date(Number(ts) * 1000);
+  if (Number.isNaN(d.getTime())) return "--";
+  return d.toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 function renderHistoryList() {
   const list = $("#history-list");
   if (!list) return;
@@ -787,18 +800,18 @@ function renderHistoryList() {
   list.innerHTML = filtered
     .map((it) => {
       const audioSrc = it.audio_url || `${state.historyArchived ? "/api/outputs/archived" : "/api/outputs"}/${encodeURIComponent(it.filename)}`;
+      const dateStr = formatHistoryTime(it.timestamp);
       const dur = it.duration_sec != null ? `${it.duration_sec}s` : "";
       const sr = it.sample_rate ? `${Math.round(it.sample_rate / 1000)}k` : "";
-      const meta = [dur, sr, it.timings_ms?.total ? `${it.timings_ms.total}ms` : ""].filter(Boolean).join(" · ");
+      const meta = [dur, sr].filter(Boolean).join(" · ");
       return `
     <div class="history-item">
-      <div class="h-top">
-        <span>${it.voice_name}${it.used_rvc ? " +RVC" : ""}</span>
-        <span class="muted">${meta}</span>
-      </div>
-      <div class="h-text" title="${(it.transcript || "").replace(/"/g, "&quot;")}">${it.transcript || ""}</div>
-      <audio controls src="${audioSrc}"></audio>
-      <div class="btn-group mt-sm">
+      <span class="h-date" title="${(it.filename || "").replace(/"/g, "&quot;")}">${dateStr}</span>
+      <span class="h-voice" title="${(it.voice_name || "").replace(/"/g, "&quot;")}">${it.voice_name}${it.used_rvc ? " +RVC" : ""}</span>
+      <span class="h-meta">${meta}</span>
+      <span class="h-text" title="${(it.transcript || "").replace(/"/g, "&quot;")}">${it.transcript || ""}</span>
+      <audio controls preload="none" src="${audioSrc}"></audio>
+      <div class="h-actions">
         <button class="btn btn-secondary btn-sm" data-reload='${encodeURIComponent(JSON.stringify(it.settings || {}))}'>Reload</button>
         <a class="btn btn-ghost btn-sm" href="${audioSrc}" download="${it.filename}">Save</a>
         <button class="btn btn-ghost btn-sm" data-arch-id="${it.id}">${state.historyArchived ? "Restore" : "Archive"}</button>
@@ -1126,12 +1139,12 @@ async function loadTrainClips() {
     .map(
       (c, i) => `
     <tr>
-      <td><input type="checkbox" class="clip-en" data-i="${i}" ${c.enabled ? "checked" : ""} /></td>
-      <td><audio controls style="height:26px;width:155px" src="/api/train/projects/${encodeURIComponent(name)}/clip/${encodeURIComponent(c.filename)}"></audio></td>
-      <td>${c.duration_sec}s</td>
-      <td><input type="text" class="input clip-txt" data-i="${i}" value="${(c.text || "").replace(/"/g, "&quot;")}" /></td>
-      <td>${c.align_score != null ? c.align_score : "--"}</td>
-      <td>${(c.flags || []).map((f) => `<span class="badge badge-flag">${f}</span>`).join(" ")}${c.oov_words && c.oov_words.length ? ` <span class="hint">(${c.oov_words.join(", ")})</span>` : ""}</td>
+      <td class="col-use"><input type="checkbox" class="clip-en" data-i="${i}" ${c.enabled ? "checked" : ""} /></td>
+      <td class="col-clip"><audio controls preload="none" class="clip-audio" src="/api/train/projects/${encodeURIComponent(name)}/clip/${encodeURIComponent(c.filename)}"></audio></td>
+      <td class="col-dur">${c.duration_sec}s</td>
+      <td class="col-text"><input type="text" class="input clip-txt" data-i="${i}" value="${(c.text || "").replace(/"/g, "&quot;")}" /></td>
+      <td class="col-align">${c.align_score != null ? c.align_score : "--"}</td>
+      <td class="col-flags">${(c.flags || []).map((f) => `<span class="badge badge-flag">${f}</span>`).join(" ")}${c.oov_words && c.oov_words.length ? ` <span class="hint">(${c.oov_words.join(", ")})</span>` : ""}</td>
     </tr>`
     )
     .join("");

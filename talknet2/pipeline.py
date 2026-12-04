@@ -726,6 +726,8 @@ class ControllableTalkNet2:
         for mp in metas[:limit]:
             try:
                 data = json.loads(mp.read_text(encoding="utf-8"))
+                if not data.get("timestamp"):
+                    data["timestamp"] = int(mp.stat().st_mtime)
                 audio_p = target_dir / str(data.get("filename", ""))
                 data["archived"] = archived
                 data["size_kb"] = round(audio_p.stat().st_size / 1024.0, 1) if audio_p.exists() else None

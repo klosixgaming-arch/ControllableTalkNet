@@ -266,7 +266,7 @@
           </div>
         </div>
         <p class="hint" id="history-folder-hint">Active clips live in <code>outputs/</code>. Archived clips move cleanly to <code>outputs/archived_audio_clips/</code>.</p>
-        <div id="history-list" class="history-grid mt-md"></div>
+        <div id="history-list" class="history-list mt-md"></div>
       </div>
     </section>
 
@@ -378,12 +378,12 @@
               <table class="clips-table">
                 <thead>
                   <tr>
-                    <th>Use</th>
-                    <th>Clip</th>
-                    <th>Dur</th>
-                    <th>Transcript (editable)</th>
-                    <th>Align</th>
-                    <th>Flags / OOV</th>
+                    <th class="col-use">Use</th>
+                    <th class="col-clip">Clip</th>
+                    <th class="col-dur">Dur</th>
+                    <th class="col-text">Transcript (editable)</th>
+                    <th class="col-align">Align</th>
+                    <th class="col-flags" title="Quality flags (hallucination, low_alignment, clipping, too_short) and OOV (Out-Of-Vocabulary words not in the pronunciation dictionary).">Flags / OOV</th>
                   </tr>
                 </thead>
                 <tbody id="train-clips-tbody">

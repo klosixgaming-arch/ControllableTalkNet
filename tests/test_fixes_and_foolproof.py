@@ -328,6 +328,7 @@ def test_resume_rvc_pretrains_history_archive_and_deletes(tmp_path: Path, monkey
         "train-rvc-pretrain",
         "confirm-modal",
         "slider-head",
+        "history-list",
     ):
         assert required in html, f"Missing UI marker: {required}"
 
@@ -343,6 +344,7 @@ def test_resume_rvc_pretrains_history_archive_and_deletes(tmp_path: Path, monkey
     h_active = client.get("/api/history?archived=false")
     assert h_active.status_code == 200
     assert [i["id"] for i in h_active.json()["items"]] == ["clip_001"]
+    assert isinstance(h_active.json()["items"][0]["timestamp"], int)
 
     arch_resp = client.post("/api/history/clip_001/archive")
     assert arch_resp.status_code == 200
