@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ControllableTalkNet 2.0 Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo">CTN</span>
+      <div>
+        <h1>ControllableTalkNet <span>2.0</span></h1>
+        <p class="subtitle">Cross-Vendor TalkNet + Singing Autotune + RVC v2</p>
+      </div>
+    </div>
+    <nav class="tabs" id="main-tabs">
+      <button class="tab active" data-tab="synth">Synthesize</button>
+      <button class="tab" data-tab="train">Train Voice</button>
+      <button class="tab" data-tab="batch">Batch Script</button>
+      <button class="tab" data-tab="models">Models &amp; System</button>
+    </nav>
+    <div class="hw-pill" id="hw-pill" title="Active compute device">Detecting hardware...</div>
+  </header>
+
+  <div id="hw-warnings" class="warn-banner hidden"></div>
+
+  <main class="workspace">
+    <!-- ==================== TAB 1: SYNTHESIZE ==================== -->
+    <section id="tab-synth" class="tab-panel active">
+      <div class="synth-grid">
+        <div class="synth-main">
+          <!-- Voice & Reference Row -->
+          <div class="card-row">
+            <div class="card">
+              <div class="card-head">
+                <h2>1. Voice Character</h2>
+                <div class="badges" id="voice-badges"></div>
+              </div>
+              <div class="field-row">
+                <select id="voice-select" class="input grow"></select>
+                <button id="btn-refresh-voices" class="btn btn-ghost" title="Rescan models">Refresh</button>
+              </div>
+              <div class="inline-checks mt-sm">
+                <label class="check"><input type="checkbox" id="chk-dra" /> Disable reference audio (Text-Only / DRA)</label>
+                <label class="field-inline">Speed <input type="number" id="num-speed" value="1.0" min="0.5" max="2.0" step="0.05" class="input input-sm" /></label>
+              </div>
+              <p class="hint" id="voice-notes"></p>
+            </div>
+
+            <div class="card" id="ref-card">
+              <div class="card-head">
+                <h2>2. Reference Audio (Singing / Speech)</h2>
+                <div class="btn-group">
+                  <button id="btn-mic" class="btn btn-secondary">Record Mic</button>
+                  <button id="btn-whisper" class="btn btn-secondary">Whisper Transcribe</button>
+                </div>
+              </div>
+              <div class="dropzone" id="ref-dropzone">
+                <input type="file" id="ref-file-input" accept="audio/*" hidden />
+                <span>Drop audio here or <strong>click to upload</strong> (WAV / MP3 / FLAC / M4A)</span>
+              </div>
+              <div class="field-row mt-sm">
+                <select id="ref-select" class="input grow"></select>
+                <button id="btn-analyze-ref" class="btn btn-ghost">Re-Analyze</button>
+              </div>
+              <audio id="ref-audio-player" controls class="audio-player mt-sm hidden"></audio>
+              <div class="meta-line" id="ref-status">No reference audio selected.</div>
+            </div>
+          </div>
+
+          <!-- Piano Roll Pitch Editor + Autotune -->
+          <div class="card" id="pitch-card">
+            <div class="card-head">
+              <h2>3. Singing Pitch Editor &amp; Autotune</h2>
+              <div class="btn-group">
+                <span class="pill" id="detected-key-pill">Key: --</span>
+                <button id="btn-pitch-preview" class="btn btn-secondary">Preview Pitch</button>
+                <button id="btn-pitch-smooth" class="btn btn-ghost" title="Smooth edited pitch curve">Smooth</button>
+                <button id="btn-pitch-reset" class="btn btn-ghost">Reset Edits</button>
+              </div>
+            </div>
+
+            <div class="piano-roll-wrap">
+              <canvas id="pitch-canvas" width="960" height="220"></canvas>
+              <div class="canvas-legend">
+                <span><i class="dot dot-orig"></i> Original F0</span>
+                <span><i class="dot dot-tuned"></i> Active / Autotuned F0 (click &amp; drag to draw notes)</span>
+                <span id="pitch-cursor-note" class="muted">Hover canvas to inspect note</span>
+              </div>
+            </div>
+            <audio id="pitch-preview-player" controls class="audio-player mt-sm hidden"></audio>
+
+            <div class="controls-grid mt-md">
+              <label class="check strong"><input type="checkbox" id="chk-autotune" /> Enable Singing Autotune</label>
+              <label>Mode
+                <select id="at-mode" class="input">
+                  <option value="pre" selected>Pre-Synthesis (Cleanest, 0 artifacts)</option>
+                  <option value="post">Post-Synthesis Pitch Track</option>
+                  <option value="both">Both (Pre + Post Lock)</option>
+                </select>
+              </label>
+              <label>Key
+                <select id="at-key" class="input"></select>
+              </label>
+              <label>Scale
+                <select id="at-scale" class="input"></select>
+              </label>
+              <label>Pitch Shift (<span id="lbl-shift">0</span> st)
+                <input type="range" id="rng-shift" min="-12" max="12" step="1" value="0" />
+              </label>
+              <label>Strength (<span id="lbl-at-strength">85</span>%)
+                <input type="range" id="rng-at-strength" min="0" max="100" step="5" value="85" />
+              </label>
+              <label>Retune Speed (<span id="lbl-at-speed">25</span> ms)
+                <input type="range" id="rng-at-speed" min="0" max="150" step="5" value="25" />
+              </label>
+              <label>Preserve Vibrato (<span id="lbl-at-vib">75</span>%)
+                <input type="range" id="rng-at-vib" min="0" max="100" step="5" value="75" />
+              </label>
+            </div>
+          </div>
+
+          <!-- Transcript + Quality + RVC -->
+          <div class="card-row">
+            <div class="card grow-2">
+              <div class="card-head">
+                <h2>4. Transcript (Supports {ARPABET})</h2>
+                <span class="hint">Shortcut: <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to Generate</span>
+              </div>
+              <textarea id="transcript" rows="4" class="input textarea" placeholder="Type lyrics or dialogue here, or click Whisper Transcribe above..."></textarea>
+              <div class="arpa-box" id="arpa-box">ARPAbet preview appears here after synthesis.</div>
+
+              <div class="gen-bar mt-md">
+                <select id="out-format" class="input input-sm">
+                  <option value="wav">WAV</option>
+                  <option value="flac">FLAC</option>
+                  <option value="mp3">MP3</option>
+                </select>
+                <select id="out-sr" class="input input-sm">
+                  <option value="">Native SR</option>
+                  <option value="22050">22.05 kHz</option>
+                  <option value="32000">32 kHz</option>
+                  <option value="44100">44.1 kHz</option>
+                  <option value="48000">48 kHz</option>
+                </select>
+                <button id="btn-generate" class="btn btn-primary btn-lg grow">Generate Voice</button>
+              </div>
+
+              <div id="output-box" class="output-box hidden mt-md">
+                <div class="output-head">
+                  <strong>Output</strong>
+                  <div class="timings" id="output-timings"></div>
+                  <a id="btn-download" class="btn btn-ghost btn-sm" download>Download</a>
+                </div>
+                <audio id="output-audio" controls class="audio-player mt-sm"></audio>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Quality &amp; RVC v2</h2>
+              </div>
+              <div class="stack">
+                <label>Pitch Extractor
+                  <select id="pitch-extractor" class="input">
+                    <option value="rmvpe" selected>RMVPE (Fast, Best for Singing)</option>
+                    <option value="fcpe">FCPE (Ultra-Fast, Great for CPU)</option>
+                    <option value="torchcrepe">torchcrepe (GPU Weighted)</option>
+                    <option value="legacy">torchcrepe Viterbi (Legacy Parity)</option>
+                  </select>
+                </label>
+                <label class="check"><input type="checkbox" id="chk-srec" /> Reduce metallic noise (GPU/XPU VQGAN srec)</label>
+                <label class="check"><input type="checkbox" id="chk-superres" checked /> 32 kHz Super-Resolution (when RVC off)</label>
+                <label class="check"><input type="checkbox" id="chk-norm" checked /> Loudness Normalize</label>
+
+                <hr class="divider" />
+                <label class="check strong accent-text"><input type="checkbox" id="chk-rvc" /> Enable RVC v2 Enhancement (40/48 kHz)</label>
+                <label>RVC Model (.pth)
+                  <select id="rvc-select" class="input">
+                    <option value="">(Use Voice's Paired RVC Model)</option>
+                  </select>
+                </label>
+                <label class="check" title="Feeds TalkNet/autotuned melody F0 directly into RVC NSF vocoder for zero-drift singing pitch!">
+                  <input type="checkbox" id="chk-rvc-f0lock" checked /> Direct F0 Lock (Best for Singing!)
+                </label>
+                <label>Index Rate (<span id="lbl-rvc-idx">0.45</span>)
+                  <input type="range" id="rng-rvc-idx" min="0" max="1" step="0.05" value="0.45" />
+                </label>
+                <label>Protect Consonants (<span id="lbl-rvc-prot">0.33</span>)
+                  <input type="range" id="rng-rvc-prot" min="0" max="0.5" step="0.02" value="0.33" />
+                </label>
+                <label>RVC Semitone Offset (<span id="lbl-rvc-key">0</span>)
+                  <input type="range" id="rng-rvc-key" min="-12" max="12" step="1" value="0" />
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Output History Sidebar -->
+        <aside class="card history-panel">
+          <div class="card-head">
+            <h2>History</h2>
+            <button id="btn-refresh-history" class="btn btn-ghost btn-sm">Refresh</button>
+          </div>
+          <div id="history-list" class="history-list"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: EASY TRAIN WIZARD ==================== -->
+    <section id="tab-train" class="tab-panel">
+      <div class="train-layout">
+        <div class="card">
+          <div class="card-head">
+            <h2>Step 1. Voice Dataset &amp; Audio Upload</h2>
+            <select id="train-existing-projects" class="input input-sm">
+              <option value="">Load existing project...</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <input type="text" id="train-project-name" class="input grow" placeholder="Voice / Project name (e.g. MySinger)" />
+          </div>
+          <div class="dropzone mt-sm" id="train-dropzone">
+            <input type="file" id="train-file-input" accept="audio/*" multiple hidden />
+            <span>Drop voice recordings here (any format, any length) or <strong>click to select files</strong></span>
+          </div>
+          <div id="train-stats-bar" class="stats-bar mt-sm">Upload raw audio to begin. Master clips stay at 48 kHz for RVC and 22.05 kHz for TalkNet.</div>
+          <div id="train-warnings" class="warn-inline hidden"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Step 2. Auto-Slice &amp; Whisper Transcribe</h2>
+          </div>
+          <div class="field-row wrap">
+            <button id="btn-train-slice" class="btn btn-secondary">Auto-Slice Audio (VAD)</button>
+            <button id="btn-train-transcribe" class="btn btn-secondary">Auto-Transcribe (Whisper + Align Check)</button>
+            <span class="hint">Tip: If training <strong>RVC Only</strong>, you can skip transcription completely!</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Step 3. Review Clips &amp; Fix Transcripts</h2>
+            <div class="btn-group">
+              <button id="btn-train-reload-clips" class="btn btn-ghost btn-sm">Reload</button>
+              <button id="btn-train-save-clips" class="btn btn-primary btn-sm">Save Edits</button>
+            </div>
+          </div>
+          <div class="clips-table-wrap">
+            <table class="clips-table">
+              <thead>
+                <tr>
+                  <th>Use</th>
+                  <th>Clip</th>
+                  <th>Dur</th>
+                  <th>Transcript (editable)</th>
+                  <th>Align</th>
+                  <th>Flags / OOV</th>
+                </tr>
+              </thead>
+              <tbody id="train-clips-tbody">
+                <tr><td colspan="6" class="muted center">No sliced clips yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Step 4. Train Model (TalkNet + RVC v2)</h2>
+          </div>
+          <div class="controls-grid">
+            <label>Training Mode
+              <select id="train-mode" class="input">
+                <option value="talknet_and_rvc" selected>TalkNet + RVC v2 (Best All-Around Voice)</option>
+                <option value="singer_and_rvc">TalkNetSinger + RVC v2 (Best for Singing)</option>
+                <option value="rvc_only">RVC v2 Only (Fastest, No Transcripts Needed)</option>
+                <option value="talknet_only">TalkNet Only (Classic .nemo)</option>
+                <option value="singer_only">TalkNetSinger Only (.nemo)</option>
+              </select>
+            </label>
+            <label>Quality Preset
+              <select id="train-preset" class="input">
+                <option value="quick">Quick (Fast test)</option>
+                <option value="standard" selected>Standard (Recommended)</option>
+                <option value="best">Best (Longer training)</option>
+              </select>
+            </label>
+            <label>Warm-Start TalkNet From
+              <select id="train-warmstart" class="input">
+                <option value="">Auto (Pretrained / First Local Voice)</option>
+              </select>
+            </label>
+            <label>RVC Sample Rate
+              <select id="train-rvc-sr" class="input">
+                <option value="40000" selected>40 kHz (Standard RVC v2)</option>
+                <option value="48000">48 kHz (Studio / Singing)</option>
+              </select>
+            </label>
+            <label>TalkNet Batch Size
+              <input type="number" id="train-batch" class="input" value="16" min="1" max="64" />
+            </label>
+            <label>RVC Batch Size
+              <input type="number" id="train-rvc-batch" class="input" value="4" min="1" max="32" />
+            </label>
+          </div>
+          <div class="field-row mt-md">
+            <button id="btn-train-start" class="btn btn-primary btn-lg">Start Training</button>
+            <button id="btn-train-cancel" class="btn btn-danger hidden">Cancel Job</button>
+          </div>
+
+          <div id="train-progress-box" class="progress-box mt-md hidden">
+            <div class="progress-head">
+              <strong id="train-job-stage">Idle</strong>
+              <span id="train-job-pct">0%</span>
+            </div>
+            <div class="progress-track"><div id="train-job-bar" class="progress-fill"></div></div>
+            <p class="hint" id="train-job-msg"></p>
+            <canvas id="loss-canvas" width="760" height="140" class="loss-canvas"></canvas>
+            <pre id="train-logs" class="log-box"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: BATCH SCRIPT ==================== -->
+    <section id="tab-batch" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Batch / Script Mode (Text-Only Queue)</h2>
+        </div>
+        <div class="field-row">
+          <select id="batch-voice" class="input grow"></select>
+          <label class="check"><input type="checkbox" id="batch-rvc" /> Apply RVC</label>
+          <button id="btn-batch-run" class="btn btn-primary">Render All Lines</button>
+        </div>
+        <textarea id="batch-lines" rows="8" class="input textarea mt-sm" placeholder="Enter one line per take..."></textarea>
+        <div id="batch-results" class="mt-md"></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: MODELS, DICTIONARY & SYSTEM ==================== -->
+    <section id="tab-models" class="tab-panel">
+      <div class="card-row">
+        <div class="card">
+          <div class="card-head">
+            <h2>Hardware &amp; Backend Settings</h2>
+          </div>
+          <pre id="sys-info-pre" class="log-box"></pre>
+          <div class="controls-grid mt-md">
+            <label>Compute Device
+              <select id="cfg-device" class="input">
+                <option value="auto">Auto (Best Available)</option>
+                <option value="xpu">Intel Arc XPU (Core Ultra / Arc)</option>
+                <option value="cuda">NVIDIA CUDA / AMD ROCm</option>
+                <option value="cpu">CPU Only</option>
+              </select>
+            </label>
+            <label>Whisper Model
+              <select id="cfg-whisper" class="input">
+                <option value="openai/whisper-tiny">whisper-tiny (Fastest)</option>
+                <option value="openai/whisper-base">whisper-base</option>
+                <option value="openai/whisper-small">whisper-small (Balanced)</option>
+                <option value="openai/whisper-medium">whisper-medium</option>
+                <option value="openai/whisper-large-v3-turbo">whisper-large-v3-turbo (Best)</option>
+              </select>
+            </label>
+          </div>
+          <label class="mt-sm block">Extra Model Directories (one per line, e.g. A:\TalkNetOffline\ControllableTalkNet\models)
+            <textarea id="cfg-extra-dirs" rows="3" class="input textarea"></textarea>
+          </label>
+          <label class="check mt-sm"><input type="checkbox" id="cfg-onnx" /> Use ONNX Runtime Vocoder (DirectML / OpenVINO / CPU)</label>
+          <button id="btn-save-cfg" class="btn btn-primary mt-md">Save &amp; Apply Settings</button>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Import Voice / Upload RVC Model</h2>
+          </div>
+          <div class="stack">
+            <div class="field-row">
+              <input type="text" id="import-voice-name" class="input grow" placeholder="Voice name for ZIP import" />
+              <input type="file" id="import-voice-zip" accept=".zip" class="input" />
+              <button id="btn-import-zip" class="btn btn-secondary">Import ZIP</button>
+            </div>
+            <hr class="divider" />
+            <div class="field-row">
+              <input type="file" id="upload-rvc-file" accept=".pth,.index" class="input grow" />
+              <button id="btn-upload-rvc" class="btn btn-secondary">Upload RVC (.pth / .index)</button>
+            </div>
+            <hr class="divider" />
+            <h3>Custom Pronunciation Dictionary (horsewords.clean)</h3>
+            <div class="field-row">
+              <input type="text" id="dict-word" class="input" placeholder="Word (e.g. TALKNET)" />
+              <input type="text" id="dict-arpa" class="input grow" placeholder="ARPAbet (e.g. T AO1 K N EH2 T)" />
+              <button id="btn-dict-add" class="btn btn-secondary">Add</button>
+            </div>
+            <div id="dict-status" class="hint"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-md">
+        <div class="card-head">
+          <h2>Local Voices &amp; RVC Pairing</h2>
+        </div>
+        <div class="clips-table-wrap">
+          <table class="clips-table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Capabilities</th>
+                <th>Paired RVC Model</th>
+                <th>Default Shift</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="models-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

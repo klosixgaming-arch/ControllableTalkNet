@@ -1,26 +1,59 @@
-# Controllable TalkNet 
-Controllable TalkNet is a web application that lets you synthesize speech, 
-which mimics the pitch and pacing of an existing audio clip. It's based on [NVIDIA's implementation](https://github.com/NVIDIA/NeMo)
-of TalkNet 2, with some changes to support singing synthesis and higher audio quality.
+# ControllableTalkNet 2.0
 
-## Requirements
-* A Google account to run Colab, or...
-* An NVIDIA GPU with 4+ GB of VRAM
-* 10 GB of free space
+Modernized, fast, cross-vendor fork of [SortAnon/ControllableTalkNet](https://github.com/SortAnon/ControllableTalkNet) with zero NVIDIA NeMo, TensorFlow, Hydra, PyTorch Lightning, or `fairseq` runtime dependencies.
 
-## How to run
-### Google Colab
-* [Go to the Colab notebook](https://colab.research.google.com/drive/1aj6Jk8cpRw7SsN3JSYCv57CrR6s0gYPB) and follow the instructions.
+## Key Upgrades
+- **Cross-Vendor Hardware (Windows & Linux):**
+  - **Intel Arc / Core Ultra (e.g. Core Ultra 7 268V vPro / Arc 140V shared memory):** Native `torch.xpu` acceleration for inference and training.
+  - **NVIDIA RTX 20 / 30 / 40 / 50 (including Blackwell `sm_120`):** Native PyTorch 2.x + CUDA 12.8+.
+  - **AMD Radeon:** Native ROCm on Linux (`--amd-rocm`), plus ONNX Runtime DirectML (`--directml`) for Windows DX12 GPUs.
+  - **CPU & Apple Silicon (MPS):** Fast fallback with RMVPE/FCPE and ONNX Runtime.
+- **100% Backwards-Compatible Models:** Loads existing `TalkNetSpect.nemo`, `TalkNetSinger.nemo`, `TalkNetDurs.nemo`, `TalkNetPitch.nemo`, `hifiganmodel`, `hifisr`, `hifirec`, and `vqgan32_universal_57000.ckpt` (`srec`) directly, caching converted `.safetensors` weights for millisecond reloads.
+- **Singing-Grade Autotune & Interactive Piano Roll:**
+  - Vibrato-preserving, key/scale-aware F0 correction (with auto key detection, note hysteresis, octave despiking, and retune glide) applied before synthesis (zero PSOLA metallic artifacts) plus improved voiced-only post-tracking.
+  - Interactive browser Piano-Roll canvas to inspect, draw, smooth, and preview F0 contours.
+- **Fairseq-Free RVC v2 Integration (Inference + Training):**
+  - Uses Hugging Face `transformers` ContentVec (`lengyue233/content-vec-best`) and shared RMVPE.
+  - **Direct F0 Lock for Singing:** Feeds TalkNet's exact target/autotuned melody F0 directly into RVC's 40/48 kHz NSF-HiFiGAN vocoder for crisp timbre and locked pitch.
+- **Easy Train Voice Wizard:**
+  - Upload raw recordings -> VAD auto-slice (preserving **48 kHz** master clips for RVC and **22.05 kHz** clips for TalkNet) -> cross-vendor Whisper transcription + CTC alignment quality check -> review/edit table -> train **TalkNet + RVC**, **TalkNetSinger + RVC**, **RVC Only**, or **TalkNet Only**.
 
-### TalkNet Offline (Windows)
-* [Download the setup script](https://github.com/SortAnon/ControllableTalkNet/releases/latest/download/TalkNetOffline.zip)
-and extract it to a folder.
-* Run setup.bat. The initial setup will take about 20 minutes.
-* When it's done, run talknet.bat to start TalkNet on http://127.0.0.1:8050/. To download updates, run update.bat.
+## Quick Start
 
-### Docker (Linux)
-* Install Docker and NVIDIA Container Toolkit.
-* [Download the Dockerfile.](https://raw.githubusercontent.com/SortAnon/ControllableTalkNet/main/Dockerfile)
-Open a terminal, and navigate to the directory where you saved it.
-* Run ```docker build -t talknet-offline .``` to build the image. Add ```sudo``` if you're not using rootless Docker.
-* Run ```docker run -it --gpus all -p 8050:8050 talknet-offline``` to start TalkNet on http://127.0.0.1:8050/.
+### Windows
+```bat
+:: Auto-detect GPU, or specify explicitly:
+setup.bat --intel      :: Intel Core Ultra / Arc (XPU)
+setup.bat --nvidia     :: NVIDIA RTX 20/30/40/50 (CUDA 12.8)
+setup.bat --directml   :: AMD / DX12 via ONNX DirectML
+setup.bat --cpu        :: CPU only
+
+run.bat
+```
+
+### Linux
+```bash
+chmod +x setup.sh run.sh
+./setup.sh --intel     # Intel Core Ultra / Arc (XPU, requires Intel xe/Level Zero runtime)
+./setup.sh --nvidia    # NVIDIA RTX 20/30/40/50 (CUDA 12.8)
+./setup.sh --amd-rocm  # AMD Radeon (ROCm)
+./setup.sh --cpu       # CPU only
+
+./run.sh
+```
+
+Open `http://127.0.0.1:8050` in your browser.
+
+### CLI Usage
+```bash
+.venv/Scripts/python controllable_talknet_cli.py \
+  -m 1hGy7OUibrYrmkww8zC5G3TIUD_LfLOya \
+  -i song_clip.wav \
+  -t "Testing singing voice transfer with autotune" \
+  --autotune --autotune-key auto --autotune-scale major \
+  --rvc --rvc-model models/rvc/my_voice.pth \
+  -o output.wav
+```
+
+## License
+GNU Affero General Public License v3.0 (see [LICENSE](LICENSE)).

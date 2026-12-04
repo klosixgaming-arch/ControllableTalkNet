@@ -1,0 +1,944 @@
+/* ControllableTalkNet 2.0 Web Studio (Piano Roll F0 Editor + Singing Autotune + RVC v2 + Easy Train Wizard) */
+
+const state = {
+  voices: [],
+  rvcModels: [],
+  references: [],
+  refPath: null,
+  origF0: [],
+  editedF0: [],
+  previewF0: [],
+  pitchEditedByUser: false,
+  preloadTimer: null,
+  autotuneTimer: null,
+  mediaRecorder: null,
+  micChunks: [],
+  trainPollTimer: null,
+  trainClips: [],
+};
+
+const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+function hzToMidi(hz) {
+  return hz > 1 ? 69 + 12 * Math.log2(hz / 440) : 0;
+}
+function midiToHz(m) {
+  return m > 1 ? 440 * Math.pow(2, (m - 69) / 12) : 0;
+}
+function midiToName(m) {
+  if (m < 12) return "--";
+  const r = Math.round(m);
+  return `${NOTE_NAMES[((r % 12) + 12) % 12]}${Math.floor(r / 12) - 1}`;
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, opts);
+  if (!res.ok) {
+    let msg = `${res.status} ${res.statusText}`;
+    try {
+      const j = await res.json();
+      if (j.detail) msg = j.detail;
+    } catch (_) {}
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+// ---------------- Tabs ----------------
+$$("#main-tabs .tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    $$("#main-tabs .tab").forEach((b) => b.classList.remove("active"));
+    $$(".tab-panel").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    $(`#tab-${btn.dataset.tab}`).classList.add("active");
+    if (btn.dataset.tab === "train") loadTrainProjects();
+    if (btn.dataset.tab === "models") renderModelsTable();
+  });
+});
+
+// ---------------- System Init ----------------
+async function initSystem() {
+  const data = await api("/api/system");
+  const sys = data.system;
+  const cfg = data.config;
+
+  const mem = sys.active_memory_gb ? ` · ${sys.active_memory_gb} GB${sys.is_shared_memory ? " shared" : ""}` : "";
+  $("#hw-pill").textContent = `${sys.active_backend.toUpperCase()} · ${sys.active_name}${mem}`;
+
+  if (sys.warnings && sys.warnings.length) {
+    $("#hw-warnings").textContent = sys.warnings.join(" | ");
+    $("#hw-warnings").classList.remove("hidden");
+  }
+
+  // Populate keys & scales
+  $("#at-key").innerHTML = data.keys.map((k) => `<option value="${k}">${k === "auto" ? "Auto Detect" : k}</option>`).join("");
+  $("#at-scale").innerHTML = data.scales
+    .map((s) => `<option value="${s}">${s.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())}</option>`)
+    .join("");
+
+  // System config tab
+  $("#sys-info-pre").textContent = JSON.stringify(sys, null, 2);
+  $("#cfg-device").value = cfg.device || "auto";
+  $("#cfg-whisper").value = cfg.whisper_model || "openai/whisper-small";
+  $("#cfg-extra-dirs").value = (cfg.extra_model_dirs || []).join("\n");
+  $("#cfg-onnx").checked = !!cfg.use_onnx_inference;
+}
+
+async function loadVoices() {
+  const data = await api("/api/voices");
+  state.voices = data.voices || [];
+
+  const opts = state.voices.length
+    ? state.voices
+        .map((v) => {
+          const tags = [v.is_singing ? "Singing" : "Speech", v.rvc_model ? "+RVC" : ""].filter(Boolean).join(" ");
+          return `<option value="${v.id}">${v.name} [${tags}]</option>`;
+        })
+        .join("")
+    : `<option value="">No local voices found (add models dir or train one!)</option>`;
+
+  $("#voice-select").innerHTML = opts;
+  $("#batch-voice").innerHTML = opts;
+  $("#train-warmstart").innerHTML =
+    `<option value="">Auto (Pretrained / First Local Voice)</option>` +
+    state.voices.map((v) => `<option value="${v.id}">${v.name}</option>`).join("");
+
+  onVoiceSelected();
+  renderModelsTable();
+}
+
+async function loadRvcModels() {
+  const data = await api("/api/rvc/models");
+  state.rvcModels = data.models || [];
+  $("#rvc-select").innerHTML =
+    `<option value="">(Use Voice's Paired RVC Model)</option>` +
+    state.rvcModels.map((m) => `<option value="${m.path}">${m.name} (${m.size_mb} MB)</option>`).join("");
+}
+
+async function loadReferences() {
+  const data = await api("/api/references");
+  state.references = data.files || [];
+  $("#ref-select").innerHTML =
+    `<option value="">-- Select uploaded / recorded reference --</option>` +
+    state.references.map((f) => `<option value="${f.path}">${f.name} (${f.size_kb} KB)</option>`).join("");
+}
+
+function onVoiceSelected() {
+  const vid = $("#voice-select").value;
+  const v = state.voices.find((x) => x.id === vid);
+  if (!v) return;
+
+  const badges = [];
+  if (v.is_singing) badges.push(`<span class="badge badge-sing">Singing</span>`);
+  if (v.has_pitch_pred) badges.push(`<span class="badge badge-dra">Pitch Pred</span>`);
+  if (v.rvc_model) badges.push(`<span class="badge badge-rvc">RVC Paired</span>`);
+  $("#voice-badges").innerHTML = badges.join("");
+  $("#voice-notes").textContent = v.notes || `Loaded from: ${v.path}`;
+
+  if (v.default_pitch_shift) {
+    $("#rng-shift").value = v.default_pitch_shift;
+    $("#lbl-shift").textContent = v.default_pitch_shift;
+  }
+
+  // Debounced warm-preload on dropdown change (250ms) so arrow-key scrolling never thrashes VRAM
+  clearTimeout(state.preloadTimer);
+  state.preloadTimer = setTimeout(() => {
+    fetch(`/api/voices/${encodeURIComponent(vid)}/preload`, { method: "POST" }).catch(() => {});
+  }, 250);
+}
+
+$("#voice-select").addEventListener("change", onVoiceSelected);
+$("#btn-refresh-voices").addEventListener("click", () => { loadVoices(); loadRvcModels(); });
+$("#chk-dra").addEventListener("change", (e) => {
+  $("#ref-card").style.opacity = e.target.checked ? "0.45" : "1";
+});
+
+// ---------------- Reference Upload, Mic Recording & Analysis ----------------
+const refDrop = $("#ref-dropzone");
+const refInput = $("#ref-file-input");
+refDrop.addEventListener("click", () => refInput.click());
+refDrop.addEventListener("dragover", (e) => { e.preventDefault(); refDrop.classList.add("dragover"); });
+refDrop.addEventListener("dragleave", () => refDrop.classList.remove("dragover"));
+refDrop.addEventListener("drop", (e) => {
+  e.preventDefault();
+  refDrop.classList.remove("dragover");
+  if (e.dataTransfer.files[0]) uploadReferenceFile(e.dataTransfer.files[0]);
+});
+refInput.addEventListener("change", () => {
+  if (refInput.files[0]) uploadReferenceFile(refInput.files[0]);
+});
+
+async function uploadReferenceFile(file) {
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  $("#ref-status").textContent = `Uploading ${file.name}...`;
+  const res = await api("/api/references/upload", { method: "POST", body: fd });
+  await loadReferences();
+  $("#ref-select").value = res.path;
+  await selectAndAnalyzeRef(res.path, res.name);
+}
+
+$("#ref-select").addEventListener("change", async (e) => {
+  const p = e.target.value;
+  if (!p) return;
+  const f = state.references.find((x) => x.path === p);
+  await selectAndAnalyzeRef(p, f ? f.name : "ref.wav");
+});
+
+$("#btn-analyze-ref").addEventListener("click", async () => {
+  if (state.refPath) await selectAndAnalyzeRef(state.refPath, "");
+});
+
+async function selectAndAnalyzeRef(path, name) {
+  state.refPath = path;
+  if (name) {
+    const player = $("#ref-audio-player");
+    player.src = `/api/references/file/${encodeURIComponent(name)}`;
+    player.classList.remove("hidden");
+  }
+  $("#ref-status").textContent = "Extracting vocal pitch (RMVPE/GPU)...";
+  try {
+    const res = await api("/api/references/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, pitch_extractor: $("#pitch-extractor").value }),
+    });
+    state.origF0 = res.f0_hz;
+    state.editedF0 = [...res.f0_hz];
+    state.previewF0 = [...res.f0_hz];
+    state.pitchEditedByUser = false;
+    $("#detected-key-pill").textContent = `Detected Key: ${res.detected_key} ${res.detected_scale}`;
+    $("#ref-status").textContent = `Analyzed ${res.duration_sec}s in ${res.elapsed_ms} ms (${res.extractor})`;
+    updateAutotunePreview();
+  } catch (err) {
+    $("#ref-status").textContent = `Error: ${err.message}`;
+  }
+}
+
+// In-browser Mic Recording
+$("#btn-mic").addEventListener("click", async () => {
+  const btn = $("#btn-mic");
+  if (state.mediaRecorder && state.mediaRecorder.state === "recording") {
+    state.mediaRecorder.stop();
+    btn.textContent = "Record Mic";
+    btn.classList.remove("btn-danger");
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    state.micChunks = [];
+    const mr = new MediaRecorder(stream);
+    mr.ondataavailable = (ev) => { if (ev.data.size > 0) state.micChunks.push(ev.data); };
+    mr.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop());
+      const blob = new Blob(state.micChunks, { type: "audio/webm" });
+      const file = new File([blob], `mic_${Date.now()}.webm`, { type: "audio/webm" });
+      await uploadReferenceFile(file);
+    };
+    state.mediaRecorder = mr;
+    mr.start();
+    btn.textContent = "Stop Recording";
+    btn.classList.add("btn-danger");
+  } catch (err) {
+    alert(`Microphone access failed: ${err.message}`);
+  }
+});
+
+// Whisper Auto-Transcribe Reference
+$("#btn-whisper").addEventListener("click", async () => {
+  if (!state.refPath) return alert("Select or record a reference audio clip first.");
+  const btn = $("#btn-whisper");
+  btn.disabled = true;
+  btn.textContent = "Transcribing...";
+  try {
+    const res = await api("/api/references/transcribe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: state.refPath }),
+    });
+    $("#transcript").value = res.transcript;
+    const oovMsg = res.oov_words.length ? ` | OOV: ${res.oov_words.join(", ")}` : "";
+    $("#ref-status").textContent = `Whisper (${res.elapsed_ms} ms)${oovMsg}`;
+  } catch (err) {
+    alert(`Whisper error: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Whisper Transcribe";
+  }
+});
+
+// ---------------- Interactive Piano-Roll Pitch Editor ----------------
+const pitchCanvas = $("#pitch-canvas");
+const pctx = pitchCanvas.getContext("2d");
+const MIDI_MIN = 38; // D2
+const MIDI_MAX = 84; // C6
+const KEY_W = 42;
+let isDrawingPitch = false;
+
+function drawPianoRoll() {
+  const w = pitchCanvas.width;
+  const h = pitchCanvas.height;
+  pctx.clearRect(0, 0, w, h);
+
+  const midiSpan = MIDI_MAX - MIDI_MIN;
+  const midiToY = (m) => h - ((m - MIDI_MIN) / midiSpan) * h;
+
+  // Piano grid background
+  const blackKeys = new Set([1, 3, 6, 8, 10]);
+  for (let m = MIDI_MIN; m <= MIDI_MAX; m++) {
+    const yTop = midiToY(m + 0.5);
+    const yBot = midiToY(m - 0.5);
+    const pc = m % 12;
+    pctx.fillStyle = blackKeys.has(pc) ? "#0b0d14" : "#111521";
+    pctx.fillRect(KEY_W, yTop, w - KEY_W, yBot - yTop);
+    pctx.fillStyle = blackKeys.has(pc) ? "#1b2030" : "#262d40";
+    pctx.fillRect(0, yTop, KEY_W - 2, Math.max(1, yBot - yTop - 1));
+    if (pc === 0) {
+      pctx.strokeStyle = "rgba(124,92,255,0.28)";
+      pctx.beginPath();
+      pctx.moveTo(KEY_W, midiToY(m));
+      pctx.lineTo(w, midiToY(m));
+      pctx.stroke();
+      pctx.fillStyle = "#94a3b8";
+      pctx.font = "10px monospace";
+      pctx.fillText(midiToName(m), 5, midiToY(m) + 3);
+    }
+  }
+
+  const plotCurve = (arr, color, width, dash = []) => {
+    if (!arr || !arr.length) return;
+    pctx.save();
+    pctx.strokeStyle = color;
+    pctx.lineWidth = width;
+    pctx.setLineDash(dash);
+    pctx.beginPath();
+    let penDown = false;
+    const n = arr.length;
+    for (let i = 0; i < n; i++) {
+      const m = hzToMidi(arr[i]);
+      if (m >= MIDI_MIN && m <= MIDI_MAX) {
+        const x = KEY_W + (i / Math.max(n - 1, 1)) * (w - KEY_W);
+        const y = midiToY(m);
+        if (!penDown) {
+          pctx.moveTo(x, y);
+          penDown = true;
+        } else {
+          pctx.lineTo(x, y);
+        }
+      } else {
+        penDown = false;
+      }
+    }
+    pctx.stroke();
+    pctx.restore();
+  };
+
+  plotCurve(state.origF0, "rgba(148, 163, 184, 0.45)", 1.5, [4, 3]);
+  plotCurve(state.previewF0.length ? state.previewF0 : state.editedF0, "#22d3ee", 2.4);
+}
+
+function editPitchAtEvent(ev) {
+  if (!state.editedF0.length) return;
+  const rect = pitchCanvas.getBoundingClientRect();
+  const scaleX = pitchCanvas.width / rect.width;
+  const scaleY = pitchCanvas.height / rect.height;
+  const x = (ev.clientX - rect.left) * scaleX;
+  const y = (ev.clientY - rect.top) * scaleY;
+  const midi = MIDI_MIN + ((pitchCanvas.height - y) / pitchCanvas.height) * (MIDI_MAX - MIDI_MIN);
+  $("#pitch-cursor-note").textContent = `${midiToName(midi)} (${midiToHz(midi).toFixed(1)} Hz)`;
+
+  if (!isDrawingPitch || x < KEY_W) return;
+  const idx = Math.round(((x - KEY_W) / (pitchCanvas.width - KEY_W)) * (state.editedF0.length - 1));
+  const hz = ev.altKey ? 0.0 : midiToHz(Math.max(MIDI_MIN, Math.min(MIDI_MAX, midi)));
+  const brush = 2;
+  for (let d = -brush; d <= brush; d++) {
+    const k = idx + d;
+    if (k >= 0 && k < state.editedF0.length) {
+      state.editedF0[k] = hz;
+    }
+  }
+  state.pitchEditedByUser = true;
+  state.previewF0 = [...state.editedF0];
+  drawPianoRoll();
+}
+
+pitchCanvas.addEventListener("mousedown", (e) => { isDrawingPitch = true; editPitchAtEvent(e); });
+pitchCanvas.addEventListener("mousemove", editPitchAtEvent);
+window.addEventListener("mouseup", () => {
+  if (isDrawingPitch) {
+    isDrawingPitch = false;
+    updateAutotunePreview();
+  }
+});
+
+$("#btn-pitch-reset").addEventListener("click", () => {
+  state.editedF0 = [...state.origF0];
+  state.pitchEditedByUser = false;
+  updateAutotunePreview();
+});
+
+$("#btn-pitch-smooth").addEventListener("click", () => {
+  if (state.editedF0.length < 5) return;
+  const src = [...state.editedF0];
+  for (let i = 2; i < src.length - 2; i++) {
+    if (src[i] > 1) {
+      const win = src.slice(i - 2, i + 3).filter((x) => x > 1);
+      if (win.length) state.editedF0[i] = win.reduce((a, b) => a + b, 0) / win.length;
+    }
+  }
+  state.pitchEditedByUser = true;
+  updateAutotunePreview();
+});
+
+$("#btn-pitch-preview").addEventListener("click", async () => {
+  const f0 = state.previewF0.length ? state.previewF0 : state.editedF0;
+  if (!f0.length) return alert("Analyze a reference clip first.");
+  const res = await fetch("/api/pitch/debug-audio", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ f0_hz: f0 }),
+  });
+  const blob = await res.blob();
+  const player = $("#pitch-preview-player");
+  player.src = URL.createObjectURL(blob);
+  player.classList.remove("hidden");
+  player.play();
+});
+
+function updateAutotunePreview() {
+  if (!state.editedF0.length) { drawPianoRoll(); return; }
+  const shift = parseFloat($("#rng-shift").value || "0");
+  const enabled = $("#chk-autotune").checked;
+
+  if (!enabled) {
+    const fac = Math.pow(2, shift / 12);
+    state.previewF0 = state.editedF0.map((x) => (x > 0 ? x * fac : 0));
+    drawPianoRoll();
+    return;
+  }
+
+  clearTimeout(state.autotuneTimer);
+  state.autotuneTimer = setTimeout(async () => {
+    try {
+      const res = await api("/api/pitch/autotune-preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          f0_hz: state.editedF0,
+          pitch_shift_semitones: shift,
+          key: $("#at-key").value,
+          scale: $("#at-scale").value,
+          strength: parseFloat($("#rng-at-strength").value) / 100,
+          retune_speed_ms: parseFloat($("#rng-at-speed").value),
+          preserve_vibrato: parseFloat($("#rng-at-vib").value) / 100,
+        }),
+      });
+      state.previewF0 = res.f0_tuned_hz;
+      $("#detected-key-pill").textContent = `Active Scale: ${res.key} ${res.scale}`;
+      drawPianoRoll();
+    } catch (_) {}
+  }, 120);
+}
+
+// Wire sliders & autotune inputs
+[
+  ["#rng-shift", "#lbl-shift"],
+  ["#rng-at-strength", "#lbl-at-strength"],
+  ["#rng-at-speed", "#lbl-at-speed"],
+  ["#rng-at-vib", "#lbl-at-vib"],
+  ["#rng-rvc-idx", "#lbl-rvc-idx"],
+  ["#rng-rvc-prot", "#lbl-rvc-prot"],
+  ["#rng-rvc-key", "#lbl-rvc-key"],
+].forEach(([rng, lbl]) => {
+  $(rng).addEventListener("input", () => {
+    $(lbl).textContent = $(rng).value;
+    if (rng.startsWith("#rng-at") || rng === "#rng-shift") updateAutotunePreview();
+  });
+});
+["#chk-autotune", "#at-key", "#at-scale"].forEach((s) => $(s).addEventListener("change", updateAutotunePreview));
+
+// ---------------- Generate ----------------
+async function doGenerate() {
+  const voice_id = $("#voice-select").value;
+  const transcript = $("#transcript").value.trim();
+  const disable_reference = $("#chk-dra").checked;
+  if (!voice_id) return alert("Select a voice first.");
+  if (!transcript) return alert("Enter a transcript.");
+  if (!disable_reference && !state.refPath) return alert("Select/upload reference audio, or enable Text-Only (DRA).");
+
+  const btn = $("#btn-generate");
+  btn.disabled = true;
+  btn.textContent = "Generating...";
+  try {
+    const payload = {
+      voice_id,
+      transcript,
+      reference_audio_path: disable_reference ? null : state.refPath,
+      disable_reference,
+      pitch_shift_semitones: parseFloat($("#rng-shift").value),
+      speed: parseFloat($("#num-speed").value || "1.0"),
+      pitch_extractor: $("#pitch-extractor").value,
+      custom_f0_hz: state.pitchEditedByUser ? state.editedF0 : null,
+      autotune: {
+        enabled: $("#chk-autotune").checked,
+        mode: $("#at-mode").value,
+        key: $("#at-key").value,
+        scale: $("#at-scale").value,
+        strength: parseFloat($("#rng-at-strength").value) / 100,
+        retune_speed_ms: parseFloat($("#rng-at-speed").value),
+        preserve_vibrato: parseFloat($("#rng-at-vib").value) / 100,
+      },
+      use_srec: $("#chk-srec").checked,
+      use_superres: $("#chk-superres").checked,
+      normalize_output: $("#chk-norm").checked,
+      rvc: {
+        enabled: $("#chk-rvc").checked,
+        model_path: $("#rvc-select").value || null,
+        f0_up_key: parseFloat($("#rng-rvc-key").value),
+        index_rate: parseFloat($("#rng-rvc-idx").value),
+        protect: parseFloat($("#rng-rvc-prot").value),
+        f0_lock: $("#chk-rvc-f0lock").checked,
+      },
+      output_format: $("#out-format").value,
+      output_sample_rate: $("#out-sr").value ? parseInt($("#out-sr").value, 10) : null,
+    };
+
+    const res = await api("/api/synthesize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    $("#arpa-box").textContent = res.arpa;
+    $("#output-box").classList.remove("hidden");
+    const aud = $("#output-audio");
+    aud.src = res.audio_url;
+    aud.play().catch(() => {});
+    const dl = $("#btn-download");
+    dl.href = res.audio_url;
+    dl.download = res.filename;
+
+    const tm = Object.entries(res.timings_ms)
+      .map(([k, v]) => `<span>${k}: <b>${v}ms</b></span>`)
+      .join(" · ");
+    const rvcTag = res.used_rvc ? " · RVC ON" : "";
+    $("#output-timings").innerHTML = `${tm} · ${res.sample_rate} Hz${rvcTag}`;
+
+    loadHistory();
+  } catch (err) {
+    alert(`Synthesis error: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Generate Voice";
+  }
+}
+
+$("#btn-generate").addEventListener("click", doGenerate);
+window.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && $("#tab-synth").classList.contains("active")) {
+    e.preventDefault();
+    doGenerate();
+  }
+});
+
+// ---------------- History ----------------
+async function loadHistory() {
+  const data = await api("/api/history?limit=30");
+  const list = $("#history-list");
+  if (!data.items.length) {
+    list.innerHTML = `<p class="hint">Generated clips appear here automatically.</p>`;
+    return;
+  }
+  list.innerHTML = data.items
+    .map(
+      (it) => `
+    <div class="history-item">
+      <div class="h-top">
+        <span>${it.voice_name}${it.used_rvc ? " +RVC" : ""}</span>
+        <span class="muted">${it.timings_ms?.total || "?"}ms</span>
+      </div>
+      <div class="h-text" title="${it.transcript}">${it.transcript}</div>
+      <audio controls src="/api/outputs/${encodeURIComponent(it.filename)}"></audio>
+      <div class="btn-group mt-sm">
+        <button class="btn btn-ghost btn-sm" data-reload='${encodeURIComponent(JSON.stringify(it.settings))}'>Reload Settings</button>
+        <a class="btn btn-ghost btn-sm" href="/api/outputs/${encodeURIComponent(it.filename)}" download>Save</a>
+      </div>
+    </div>`
+    )
+    .join("");
+
+  list.querySelectorAll("[data-reload]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const s = JSON.parse(decodeURIComponent(b.dataset.reload));
+      $("#voice-select").value = s.voice_id;
+      $("#transcript").value = s.transcript;
+      $("#chk-dra").checked = !!s.disable_reference;
+      $("#rng-shift").value = s.pitch_shift_semitones || 0;
+      $("#lbl-shift").textContent = s.pitch_shift_semitones || 0;
+      $("#chk-srec").checked = !!s.use_srec;
+      $("#chk-superres").checked = s.use_superres !== false;
+      if (s.autotune) {
+        $("#chk-autotune").checked = !!s.autotune.enabled;
+        $("#at-mode").value = s.autotune.mode || "pre";
+        $("#at-key").value = s.autotune.key || "auto";
+        $("#at-scale").value = s.autotune.scale || "chromatic";
+      }
+      if (s.rvc) {
+        $("#chk-rvc").checked = !!s.rvc.enabled;
+        $("#chk-rvc-f0lock").checked = s.rvc.f0_lock !== false;
+      }
+      onVoiceSelected();
+    });
+  });
+}
+$("#btn-refresh-history").addEventListener("click", loadHistory);
+
+// ---------------- Easy Train Wizard ----------------
+const trainDrop = $("#train-dropzone");
+const trainFileIn = $("#train-file-input");
+trainDrop.addEventListener("click", () => trainFileIn.click());
+trainDrop.addEventListener("dragover", (e) => { e.preventDefault(); trainDrop.classList.add("dragover"); });
+trainDrop.addEventListener("dragleave", () => trainDrop.classList.remove("dragover"));
+trainDrop.addEventListener("drop", (e) => {
+  e.preventDefault();
+  trainDrop.classList.remove("dragover");
+  if (e.dataTransfer.files.length) uploadTrainFiles(e.dataTransfer.files);
+});
+trainFileIn.addEventListener("change", () => {
+  if (trainFileIn.files.length) uploadTrainFiles(trainFileIn.files);
+});
+
+function getProjectName() {
+  const n = $("#train-project-name").value.trim();
+  if (!n) {
+    alert("Enter a Voice / Project name in Step 1 first.");
+    return null;
+  }
+  return n;
+}
+
+async function loadTrainProjects() {
+  const data = await api("/api/train/projects");
+  const sel = $("#train-existing-projects");
+  sel.innerHTML =
+    `<option value="">Load existing project...</option>` +
+    (data.projects || [])
+      .map((p) => `<option value="${p.project}">${p.project} (${p.enabled_clips} clips, ${p.total_minutes}m)</option>`)
+      .join("");
+}
+
+$("#train-existing-projects").addEventListener("change", async (e) => {
+  if (!e.target.value) return;
+  $("#train-project-name").value = e.target.value;
+  await loadTrainClips();
+});
+
+async function uploadTrainFiles(fileList) {
+  const name = getProjectName();
+  if (!name) return;
+  const fd = new FormData();
+  for (const f of fileList) fd.append("files", f, f.name);
+  $("#train-stats-bar").textContent = `Uploading ${fileList.length} file(s)...`;
+  const res = await api(`/api/train/projects/${encodeURIComponent(name)}/upload`, { method: "POST", body: fd });
+  renderTrainStats(res.stats);
+  loadTrainProjects();
+}
+
+function renderTrainStats(stats) {
+  if (!stats) return;
+  $("#train-stats-bar").textContent =
+    `Project: ${stats.project} | Raw files: ${stats.raw_files.length} | Clips: ${stats.enabled_clips}/${stats.total_clips} | Transcribed: ${stats.transcribed_clips} | Total: ${stats.total_minutes} min`;
+  const wb = $("#train-warnings");
+  if (stats.warnings && stats.warnings.length) {
+    wb.textContent = stats.warnings.join(" | ");
+    wb.classList.remove("hidden");
+  } else {
+    wb.classList.add("hidden");
+  }
+}
+
+async function loadTrainClips() {
+  const name = $("#train-project-name").value.trim();
+  if (!name) return;
+  const data = await api(`/api/train/projects/${encodeURIComponent(name)}/clips`);
+  renderTrainStats(data.stats);
+  state.trainClips = data.clips || [];
+  const tbody = $("#train-clips-tbody");
+  if (!state.trainClips.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="muted center">No sliced clips yet. Click Auto-Slice in Step 2.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = state.trainClips
+    .map(
+      (c, i) => `
+    <tr>
+      <td><input type="checkbox" class="clip-en" data-i="${i}" ${c.enabled ? "checked" : ""} /></td>
+      <td><audio controls style="height:26px;width:155px" src="/api/train/projects/${encodeURIComponent(name)}/clip/${encodeURIComponent(c.filename)}"></audio></td>
+      <td>${c.duration_sec}s</td>
+      <td><input type="text" class="input clip-txt" data-i="${i}" value="${(c.text || "").replace(/"/g, "&quot;")}" /></td>
+      <td>${c.align_score != null ? c.align_score : "--"}</td>
+      <td>${(c.flags || []).map((f) => `<span class="badge badge-flag">${f}</span>`).join(" ")}${c.oov_words && c.oov_words.length ? ` <span class="hint">(${c.oov_words.join(", ")})</span>` : ""}</td>
+    </tr>`
+    )
+    .join("");
+}
+
+$("#btn-train-reload-clips").addEventListener("click", loadTrainClips);
+$("#btn-train-save-clips").addEventListener("click", async () => {
+  const name = getProjectName();
+  if (!name) return;
+  const clips = state.trainClips.map((c, i) => ({
+    id: c.id,
+    text: $(`.clip-txt[data-i="${i}"]`).value,
+    enabled: $(`.clip-en[data-i="${i}"]`).checked,
+  }));
+  const res = await api(`/api/train/projects/${encodeURIComponent(name)}/clips`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clips }),
+  });
+  renderTrainStats(res.stats);
+  await loadTrainClips();
+});
+
+$("#btn-train-slice").addEventListener("click", async () => {
+  const name = getProjectName();
+  if (!name) return;
+  await api(`/api/train/projects/${encodeURIComponent(name)}/slice`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ min_sec: 1.5, max_sec: 9.5, silence_db: -38.0 }),
+  });
+  startPollingTrainJob();
+});
+
+$("#btn-train-transcribe").addEventListener("click", async () => {
+  const name = getProjectName();
+  if (!name) return;
+  await api(`/api/train/projects/${encodeURIComponent(name)}/transcribe`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ language: "en", score_alignment: true }),
+  });
+  startPollingTrainJob();
+});
+
+$("#btn-train-start").addEventListener("click", async () => {
+  const name = getProjectName();
+  if (!name) return;
+  try {
+    await api(`/api/train/projects/${encodeURIComponent(name)}/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        voice_name: name,
+        mode: $("#train-mode").value,
+        preset: $("#train-preset").value,
+        warmstart_voice_id: $("#train-warmstart").value || null,
+        batch_size: parseInt($("#train-batch").value || "16", 10),
+        rvc_sample_rate: parseInt($("#train-rvc-sr").value || "40000", 10),
+        rvc_batch_size: parseInt($("#train-rvc-batch").value || "4", 10),
+      }),
+    });
+    startPollingTrainJob();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+$("#btn-train-cancel").addEventListener("click", async () => {
+  await api("/api/train/cancel", { method: "POST" });
+});
+
+function drawLossChart(history) {
+  const c = $("#loss-canvas");
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (!history || history.length < 2) return;
+  const vals = history.map((h) => h.loss);
+  const minV = Math.min(...vals);
+  const maxV = Math.max(...vals, minV + 1e-4);
+  ctx.strokeStyle = "#22d3ee";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  vals.forEach((v, i) => {
+    const x = 10 + (i / (vals.length - 1)) * (c.width - 20);
+    const y = c.height - 14 - ((v - minV) / (maxV - minV)) * (c.height - 28);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "11px monospace";
+  ctx.fillText(`min: ${minV.toFixed(4)}  cur: ${vals[vals.length - 1].toFixed(4)}`, 12, 16);
+}
+
+function startPollingTrainJob() {
+  $("#train-progress-box").classList.remove("hidden");
+  $("#btn-train-cancel").classList.remove("hidden");
+  clearInterval(state.trainPollTimer);
+  state.trainPollTimer = setInterval(async () => {
+    try {
+      const data = await api("/api/train/status");
+      const j = data.job;
+      if (!j) return;
+      $("#train-job-stage").textContent = `${j.kind.toUpperCase()} · ${j.stage} (${j.status}) · ${j.elapsed_sec}s`;
+      const pct = Math.round((j.progress || 0) * 100);
+      $("#train-job-pct").textContent = `${pct}%`;
+      $("#train-job-bar").style.width = `${pct}%`;
+      $("#train-job-msg").textContent = j.message || "";
+      $("#train-logs").textContent = (j.logs || []).join("\n");
+      drawLossChart(j.loss_history || []);
+
+      if (j.status !== "running") {
+        clearInterval(state.trainPollTimer);
+        $("#btn-train-cancel").classList.add("hidden");
+        if (j.kind === "slice" || j.kind === "transcribe") await loadTrainClips();
+        if (j.kind === "train" && j.status === "completed") {
+          await loadVoices();
+          await loadRvcModels();
+        }
+      }
+    } catch (_) {}
+  }, 1000);
+}
+
+// ---------------- Batch Mode ----------------
+$("#btn-batch-run").addEventListener("click", async () => {
+  const voice_id = $("#batch-voice").value;
+  const lines = $("#batch-lines").value.split("\n").map((s) => s.trim()).filter(Boolean);
+  if (!voice_id || !lines.length) return alert("Select a voice and enter at least one line.");
+  const btn = $("#btn-batch-run");
+  btn.disabled = true;
+  btn.textContent = "Rendering...";
+  try {
+    const res = await api("/api/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ voice_id, lines, rvc: { enabled: $("#batch-rvc").checked } }),
+    });
+    $("#batch-results").innerHTML =
+      `<a class="btn btn-primary btn-sm" href="${res.zip_url}" download>Download All (.zip)</a>` +
+      res.items
+        .map(
+          (it, idx) =>
+            `<div class="history-item mt-sm"><div class="h-top"><span>#${idx + 1} ${it.line}</span><span>${it.timings_ms.total}ms</span></div><audio controls src="${it.audio_url}"></audio></div>`
+        )
+        .join("");
+    loadHistory();
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Render All Lines";
+  }
+});
+
+// ---------------- Models, Config & Dictionary ----------------
+$("#btn-save-cfg").addEventListener("click", async () => {
+  const dirs = $("#cfg-extra-dirs").value.split("\n").map((s) => s.trim()).filter(Boolean);
+  await api("/api/system/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      device: $("#cfg-device").value,
+      whisper_model: $("#cfg-whisper").value,
+      extra_model_dirs: dirs,
+      use_onnx_inference: $("#cfg-onnx").checked,
+    }),
+  });
+  await initSystem();
+  await loadVoices();
+  await loadRvcModels();
+  alert("Settings saved.");
+});
+
+$("#btn-import-zip").addEventListener("click", async () => {
+  const f = $("#import-voice-zip").files[0];
+  const name = $("#import-voice-name").value.trim() || (f ? f.name.replace(/\.zip$/i, "") : "");
+  if (!f) return alert("Choose a .zip file first.");
+  const fd = new FormData();
+  fd.append("name", name);
+  fd.append("file", f, f.name);
+  await api("/api/voices/import", { method: "POST", body: fd });
+  await loadVoices();
+  alert("Voice imported!");
+});
+
+$("#btn-upload-rvc").addEventListener("click", async () => {
+  const f = $("#upload-rvc-file").files[0];
+  if (!f) return alert("Choose a .pth or .index file.");
+  const fd = new FormData();
+  fd.append("file", f, f.name);
+  await api("/api/rvc/upload", { method: "POST", body: fd });
+  await loadRvcModels();
+  alert("RVC file uploaded!");
+});
+
+$("#btn-dict-add").addEventListener("click", async () => {
+  const word = $("#dict-word").value.trim();
+  const phonemes = $("#dict-arpa").value.trim();
+  if (!word || !phonemes) return;
+  try {
+    const res = await api("/api/dictionary", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ word, phonemes }),
+    });
+    $("#dict-status").textContent = `Added ${res.word} -> ${res.phonemes} to horsewords.clean`;
+    $("#dict-word").value = "";
+    $("#dict-arpa").value = "";
+  } catch (err) {
+    $("#dict-status").textContent = `Error: ${err.message}`;
+  }
+});
+
+function renderModelsTable() {
+  const tbody = $("#models-tbody");
+  if (!tbody) return;
+  tbody.innerHTML = state.voices
+    .map(
+      (v) => `
+    <tr>
+      <td><input type="text" class="input m-name" data-id="${v.id}" value="${v.name.replace(/"/g, "&quot;")}" /></td>
+      <td>${v.is_singing ? '<span class="badge badge-sing">Singing</span> ' : ""}${v.has_pitch_pred ? '<span class="badge badge-dra">DRA</span> ' : ""}${v.rvc_model ? '<span class="badge badge-rvc">RVC</span>' : ""}</td>
+      <td>
+        <select class="input m-rvc" data-id="${v.id}">
+          <option value="">None</option>
+          ${state.rvcModels.map((m) => `<option value="${m.path}" ${v.rvc_model === m.path ? "selected" : ""}>${m.name}</option>`).join("")}
+        </select>
+      </td>
+      <td><input type="number" class="input input-sm m-shift" data-id="${v.id}" value="${v.default_pitch_shift || 0}" min="-12" max="12" /></td>
+      <td><button class="btn btn-secondary btn-sm m-save" data-id="${v.id}">Save</button></td>
+    </tr>`
+    )
+    .join("");
+
+  tbody.querySelectorAll(".m-save").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const id = b.dataset.id;
+      const rvcVal = tbody.querySelector(`.m-rvc[data-id="${id}"]`).value;
+      const matched = state.rvcModels.find((m) => m.path === rvcVal);
+      await api(`/api/voices/${encodeURIComponent(id)}/meta`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: tbody.querySelector(`.m-name[data-id="${id}"]`).value,
+          rvc_model: rvcVal || "",
+          rvc_index: matched?.index_path || "",
+          default_pitch_shift: parseInt(tbody.querySelector(`.m-shift[data-id="${id}"]`).value || "0", 10),
+        }),
+      });
+      await loadVoices();
+    });
+  });
+}
+
+// ---------------- Boot ----------------
+(async () => {
+  await initSystem();
+  await Promise.all([loadVoices(), loadRvcModels(), loadReferences(), loadHistory()]);
+  drawPianoRoll();
+})();

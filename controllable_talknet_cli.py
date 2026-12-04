@@ -1,118 +1,113 @@
-# Copyright (C) 2023 HydrusBeta
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""ControllableTalkNet 2.0 CLI (backwards-compatible + Intel XPU / AMD / NVIDIA / CPU + Autotune + RVC)."""
+
+from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
-import io
-import os
+from pathlib import Path
 
-import librosa
-import soundfile
-
-import controllable_talknet
-
-RESULTS_DIR = os.path.join(controllable_talknet.RUN_PATH, 'results')
+from talknet2.audio.autotune import SCALES, AutotuneSettings
+from talknet2.audio.io import save_audio_bytes
+from talknet2.config import AppConfig
+from talknet2.pipeline import ControllableTalkNet2, SynthesisRequest
+from talknet2.rvc.inference import RVCSettings
 
 
-def parse_arguments():
-    parser = argparse.ArgumentParser(prog='Controllable TalkNet',
-                                     description="A text-to-speech program based on NVIDIA's implementation of "
-                                                 "Talknet2, with some changes to support singing synthesis and higher "
-                                                 "audio quality.")
-    parser.add_argument('-t', '--text',            type=str, required=True,                                                                   help='The text you would like a pony to say.')
-    parser.add_argument('-i', '--reference_audio', type=str,                                                                                  help='The reference audio file to use for guiding the pacing, pitch, and inflection of the generated voice.')
-    parser.add_argument('-f', '--pitch_factor',    type=int,                default=0,                                                        help='An integer specifying how many semitones by which to shift the pitch of the input audio.')
-    parser.add_argument('-o', '--output',          type=str,                                                                                  help='The desired output filepath. Be sure to include the desired extension, such as .flac or .mp3. If this argument is not passed, then the output will be written as a flac file to a "results" subdirectory in the ControllableTalkNet directory')
-    parser.add_argument('-p', '--pitch_options',   type=str,                default=[], choices=['srec', 'pc'],     nargs=argparse.REMAINDER, help='One or both of the following values: "pc", which instructs Controllable TalkNet to auto-tune the output using the reference audio, and "srec", which instructs Controllable TalkNet to attempt to reduce metallic noise in the output.')
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument( '-c', '--character',       type=str,                            choices=known_characters(),                           help='The name of the pony character whose voice you would like to generate.'),
-    group.add_argument( '-m', '--custom_model',    type=str,                                                                                  help='The name of a custom model to use for voice generation. You must place your custom model folder within the "models" folder. Pass the name of the custom model folder as this argument'),
-    return parser.parse_args()
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ControllableTalkNet 2.0",
+        description="Fast, cross-vendor TalkNet + Singing Autotune + RVC v2 CLI",
+    )
+    p.add_argument("-t", "--text", type=str, required=True, help="Transcript text (supports inline {ARPABET}).")
+    p.add_argument("-i", "--reference_audio", type=str, default=None, help="Reference audio path for prosody/singing transfer.")
+    p.add_argument("-f", "--pitch_factor", type=float, default=0.0, help="Semitones to shift reference pitch.")
+    p.add_argument("--speed", type=float, default=1.0, help="Speaking speed multiplier (for text-only / DRA mode).")
+    p.add_argument("-o", "--output", type=str, default=None, help="Output file path (.wav, .flac, .mp3).")
+    p.add_argument("-p", "--pitch_options", type=str, nargs="*", default=[], help="Legacy flags: pc (autotune), srec (VQGAN denoise).")
+    p.add_argument("-c", "--character", type=str, default=None, help="Voice name or folder ID.")
+    p.add_argument("-m", "--custom_model", type=str, default=None, help="Custom model folder name or ID.")
+    p.add_argument("--models-dir", type=str, default=None, help="Extra models directory to search.")
+    p.add_argument("--device", type=str, default="auto", help="Compute backend: auto | xpu | cuda | cuda:0 | mps | cpu.")
+    p.add_argument("--pitch-extractor", type=str, default="rmvpe", choices=["rmvpe", "fcpe", "torchcrepe", "legacy"])
+    p.add_argument("--no-superres", action="store_true", help="Disable 32 kHz HiFi-GAN super-resolution.")
+
+    # Singing autotune options
+    p.add_argument("--autotune", action="store_true", help="Enable singing-grade F0 autotune.")
+    p.add_argument("--autotune-mode", default="pre", choices=["pre", "post", "both"])
+    p.add_argument("--autotune-key", default="auto", help="Key (auto, C, C#, D, ..., B).")
+    p.add_argument("--autotune-scale", default="chromatic", choices=["auto", *list(SCALES.keys())])
+    p.add_argument("--autotune-strength", type=float, default=0.85)
+    p.add_argument("--autotune-speed-ms", type=float, default=25.0)
+    p.add_argument("--autotune-vibrato", type=float, default=0.75)
+
+    # RVC v2 options
+    p.add_argument("--rvc", action="store_true", help="Enable RVC v2 neural timbre pass.")
+    p.add_argument("--rvc-model", type=str, default=None, help="Path to RVC .pth model (defaults to voice's paired RVC).")
+    p.add_argument("--rvc-index", type=str, default=None, help="Optional FAISS .index path.")
+    p.add_argument("--rvc-index-rate", type=float, default=0.45)
+    p.add_argument("--rvc-protect", type=float, default=0.33)
+    p.add_argument("--rvc-no-f0-lock", action="store_true", help="Re-extract F0 from TalkNet output instead of locking to target F0.")
+    return p
 
 
-def known_characters():
-    dropdown_options, _ = controllable_talknet.init_dropdown.__wrapped__(None)
-    return [option['label'] for option in dropdown_options]
+def main() -> None:
+    args = build_parser().parse_args()
+    voice_id = args.custom_model or args.character
+    if not voice_id:
+        raise SystemExit("Specify --character / -c or --custom_model / -m.")
+
+    cfg = AppConfig.load()
+    cfg.device = args.device
+    if args.models_dir and args.models_dir not in cfg.extra_model_dirs:
+        cfg.extra_model_dirs.insert(0, args.models_dir)
+
+    engine = ControllableTalkNet2(cfg)
+    enable_at = args.autotune or ("pc" in args.pitch_options)
+    use_srec = "srec" in args.pitch_options
+
+    out_path = Path(args.output) if args.output else None
+    fmt = out_path.suffix.lstrip(".").lower() if out_path else "flac"
+    if fmt not in ("wav", "flac", "mp3", "ogg"):
+        fmt = "wav"
+
+    req = SynthesisRequest(
+        voice_id=voice_id,
+        transcript=args.text,
+        reference_audio_path=args.reference_audio,
+        disable_reference=(args.reference_audio is None),
+        pitch_shift_semitones=args.pitch_factor,
+        speed=args.speed,
+        pitch_extractor=args.pitch_extractor,
+        autotune=AutotuneSettings(
+            enabled=enable_at,
+            mode=args.autotune_mode,
+            key=args.autotune_key,
+            scale=args.autotune_scale,
+            strength=args.autotune_strength,
+            retune_speed_ms=args.autotune_speed_ms,
+            preserve_vibrato=args.autotune_vibrato,
+        ),
+        use_srec=use_srec,
+        use_superres=not args.no_superres,
+        rvc=RVCSettings(
+            enabled=args.rvc or bool(args.rvc_model),
+            model_path=args.rvc_model,
+            index_path=args.rvc_index,
+            index_rate=args.rvc_index_rate,
+            protect=args.rvc_protect,
+            f0_lock=not args.rvc_no_f0_lock,
+        ),
+        output_format=fmt,
+    )
+
+    res = engine.generate(req, save_history=(out_path is None))
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        data, _ = save_audio_bytes(res.audio, res.sample_rate, fmt=fmt)
+        out_path.write_bytes(data)
+        print(f"Saved: {out_path} ({res.sample_rate} Hz) | timings={res.timings_ms}")
+    else:
+        print(f"Saved: {res.output_path} ({res.sample_rate} Hz) | timings={res.timings_ms}")
 
 
-def amend_pitch_options_if_needed(args):
-    # If no reference audio is supplied, add 'dra' (Disable Reference Audio) to pitch_options
-    if not args.reference_audio:
-        args.pitch_options = list(set(args.pitch_options + ['dra']))
-
-    # If a nonzero pitch shift is specified, add 'pf' (Pitch Factor) to pitch_options
-    if args.pitch_factor != 0:
-        args.pitch_options = list(set(args.pitch_options + ['pf']))
-
-    return args.pitch_options
-
-
-def create_unique_file(args):
-    # Create a unique file name by hashing all the arguments together. Prepend part of the input text to make it easier
-    # for the user to find the output file they just generated. The file will be placed in the results directory;
-    # return the full path to the file.
-    input_hash = ''
-    if args.reference_audio and 'dra' not in args.pitch_options:
-        input_data, _ = librosa.load(args.reference_audio, sr=None)
-        input_hash = hashlib.sha256(input_data).hexdigest()[:20]
-    base_string = args.text + input_hash + str(args.character) + str(args.custom_model) + str(args.pitch_factor) + \
-                  ''.join(args.pitch_options)
-    hash = hashlib.sha256(base_string.encode('utf-8')).hexdigest()[:20]
-    unique_filename = args.text[:15] + ('...' if len(args.text) > 15 else '_') + hash + '.flac'
-    return os.path.join(RESULTS_DIR, unique_filename)
-
-
-def prepare_output_directory():
-    if not os.path.exists(RESULTS_DIR):
-        os.makedirs(RESULTS_DIR)
-
-
-def generate_audio(args) -> (float, int):
-    f0s, f0s_wo_silence, wav_name = None, None, None
-    if args.reference_audio is not None:
-        _, f0s, f0s_wo_silence, wav_name = controllable_talknet.select_file.__wrapped__(args.reference_audio, [''])
-    drive_id = 'Custom' if args.custom_model else get_drive_id_from_character(args.character)
-    src, _, _, _ = controllable_talknet.generate_audio.__wrapped__(0, drive_id, args.custom_model, args.text,
-                                                                   args.pitch_options, args.pitch_factor, wav_name,
-                                                                   f0s, f0s_wo_silence)
-    return get_audio_from_src(src, encoding='ascii')
-
-
-def get_drive_id_from_character(character):
-    dropdown_options, _ = controllable_talknet.init_dropdown.__wrapped__(None)
-    character_to_id_map = {option['label']: option['value'].split('|')[0] for option in dropdown_options}
-    return character_to_id_map.get(character)
-
-
-def write_output_file(args, output_array, output_samplerate):
-    output_path = create_unique_file(args) if args.output is None else args.output
-    soundfile.write(output_path, output_array, output_samplerate)
-
-
-def get_audio_from_src(src, encoding):
-    _, raw = src.split(',')
-    b64_output_bytes = raw.encode(encoding)
-    output_bytes = base64.b64decode(b64_output_bytes)
-    buffer = io.BytesIO(output_bytes)
-    return librosa.load(buffer, sr=None)
-
-
-if __name__ == '__main__':
-    args = parse_arguments()
-    args.pitch_options = amend_pitch_options_if_needed(args)
-    prepare_output_directory()
-    output_array, output_samplerate = generate_audio(args)
-    write_output_file(args, output_array, output_samplerate)
+if __name__ == "__main__":
+    main()
