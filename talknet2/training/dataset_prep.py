@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import numpy as np
+import scipy.signal
 import soundfile as sf
 
 from talknet2.audio.io import load_audio, normalize_loudness, resample_audio
@@ -131,6 +132,21 @@ def _slice_by_energy_vad(
     return clips
 
 
+def _clean_audio_48k(audio: np.ndarray, sr: int = 48000) -> np.ndarray:
+    """Clean raw audio at 48 kHz: remove NaN/Inf, DC offset, and sub-30 Hz mic rumble."""
+    wav = np.nan_to_num(np.asarray(audio, dtype=np.float32), nan=0.0, posinf=1.0, neginf=-1.0)
+    if wav.size == 0:
+        return wav
+    wav = (wav - float(np.mean(wav))).astype(np.float32)
+    if wav.size > 64:
+        try:
+            sos = scipy.signal.butter(2, 30.0 / (float(sr) / 2.0), btype="highpass", output="sos")
+            wav = scipy.signal.sosfiltfilt(sos, wav).astype(np.float32)
+        except Exception:
+            pass
+    return np.nan_to_num(wav, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
+
+
 def _safe_slug(name: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9_-]+", "_", name.strip()).strip("_")
     return slug or "voice_project"
@@ -174,28 +190,101 @@ class DatasetProject:
             encoding="utf-8",
         )
 
-    def get_stats(self) -> dict[str, Any]:
+    def get_stats(
+        self,
+        device_mem_gb: Optional[float] = None,
+        is_shared_mem: bool = False,
+    ) -> dict[str, Any]:
+        raw_files = self.list_raw_files()
         clips = self.load_clips()
         enabled = [c for c in clips if c.enabled]
         total_sec = sum(c.duration_sec for c in enabled)
         transcribed = sum(1 for c in enabled if c.text.strip())
         flagged = sum(1 for c in enabled if c.flags)
+
         warnings: list[str] = []
-        if total_sec < 120:
-            warnings.append("Under 2 minutes of audio: fine for a quick RVC test, but TalkNet works best with 10+ minutes.")
+        if not raw_files and not clips:
+            warnings.append("Upload raw voice recordings in Step 1 to begin.")
+        elif total_sec < 120:
+            warnings.append("Under 2 minutes of audio: fine for a quick RVC/TalkNet test; 10+ minutes is ideal.")
         elif total_sec < 600:
-            warnings.append("Under 10 minutes of audio: great for RVC v2! For TalkNet, consider warm-starting from an existing TalkNet model.")
+            warnings.append("Under 10 minutes of audio: great for 48 kHz RVC v2! Keep Warm-Start on for TalkNet.")
+
+        if total_sec < 120.0:
+            quality_tier = "Quick Test"
+        elif total_sec < 600.0:
+            quality_tier = "Good"
+        else:
+            quality_tier = "Studio Grade"
+
+        if total_sec < 60.0:
+            rec_preset = "quick"
+        elif total_sec < 900.0:
+            rec_preset = "standard"
+        else:
+            rec_preset = "best"
+
+        # Hardware-safe batch size recommendations (safe on Intel Arc shared RAM & 8GB GPUs)
+        if device_mem_gb is None or device_mem_gb <= 0:
+            rec_bs, rec_rvc_bs = 4, 2
+        elif is_shared_mem or device_mem_gb < 16.0:
+            rec_bs, rec_rvc_bs = 8, 4
+        else:
+            rec_bs, rec_rvc_bs = 16, 4
+
+        n_en = max(len(enabled), 1)
         return {
             "project": self.slug,
-            "raw_files": self.list_raw_files(),
+            "raw_files": raw_files,
             "total_clips": len(clips),
             "enabled_clips": len(enabled),
             "transcribed_clips": transcribed,
             "flagged_clips": flagged,
             "total_minutes": round(total_sec / 60.0, 2),
             "total_seconds": round(total_sec, 1),
+            "has_raw": len(raw_files) > 0,
+            "has_clips": len(clips) > 0,
+            "has_transcripts": transcribed > 0,
+            "ready_for_rvc": len(enabled) >= 1 and total_sec >= 2.0,
+            "ready_for_talknet": transcribed >= 1 and total_sec >= 2.0,
+            "quality_tier": quality_tier,
+            "recommended_preset": rec_preset,
+            "recommended_batch_size": min(rec_bs, n_en),
+            "recommended_rvc_batch_size": min(rec_rvc_bs, n_en),
             "warnings": warnings,
         }
+
+    def auto_clean_clips(self) -> dict[str, Any]:
+        """Automatically disable unusable clips (empty text, Whisper hallucinations, severe alignment failures)."""
+        clips = self.load_clips()
+        if not clips:
+            return {"disabled_count": 0, "stats": self.get_stats()}
+
+        bad_flags = {"empty_text", "hallucination", "too_short"}
+        disabled_now = 0
+        for c in clips:
+            c_flags = set(c.flags or [])
+            is_bad = bool(c_flags & bad_flags) or not c.text.strip()
+            if c.align_score is not None and c.align_score < -5.0:
+                is_bad = True
+            if is_bad and c.enabled:
+                c.enabled = False
+                disabled_now += 1
+
+        # Safety guard: never leave 0 enabled clips if at least one clip has non-empty text
+        if not any(c.enabled for c in clips):
+            texted = [c for c in clips if c.text.strip()] or clips
+            best = sorted(
+                texted,
+                key=lambda x: (x.align_score if x.align_score is not None else -10.0, x.duration_sec),
+                reverse=True,
+            )[: max(1, min(3, len(texted)))]
+            for b in best:
+                b.enabled = True
+                disabled_now = max(0, disabled_now - 1)
+
+        self.save_clips(clips)
+        return {"disabled_count": disabled_now, "stats": self.get_stats()}
 
     def slice_all_raw(
         self,
@@ -205,19 +294,43 @@ class DatasetProject:
         progress_cb: Optional[Callable[[dict], None]] = None,
     ) -> list[DatasetClip]:
         """Slice all uploaded raw files into paired 48kHz master + 22.05kHz TalkNet wav clips."""
+        raw_files = [p for p in sorted(self.raw_dir.iterdir()) if p.is_file()]
+        if not raw_files:
+            raise RuntimeError("No raw audio files uploaded yet. Drop audio files in Step 1 first.")
+
         # Clear previous sliced wavs cleanly
         for d in (self.wavs_48k, self.wavs_22k):
             for old in d.glob("*.wav"):
                 old.unlink(missing_ok=True)
 
-        raw_files = [p for p in sorted(self.raw_dir.iterdir()) if p.is_file()]
         clips: list[DatasetClip] = []
+        skipped_files: list[str] = []
         clip_idx = 0
 
         for fi, rp in enumerate(raw_files):
             if progress_cb:
-                progress_cb({"stage": "slice", "message": f"Slicing {rp.name} ({fi + 1}/{len(raw_files)})", "progress": fi / max(len(raw_files), 1)})
-            audio_48k, _ = load_audio(rp, target_sr=48000, mono=True)
+                progress_cb(
+                    {
+                        "stage": "slice",
+                        "message": f"Slicing {rp.name} ({fi + 1}/{len(raw_files)})",
+                        "progress": fi / max(len(raw_files), 1),
+                    }
+                )
+            try:
+                audio_48k, _ = load_audio(rp, target_sr=48000, mono=True)
+            except Exception as exc:
+                skipped_files.append(rp.name)
+                if progress_cb:
+                    progress_cb({"stage": "slice_warn", "message": f"Skipped unreadable file {rp.name}: {exc}"})
+                continue
+
+            audio_48k = _clean_audio_48k(audio_48k, 48000)
+            if audio_48k.size < int(0.5 * 48000) or float(np.max(np.abs(audio_48k))) <= 1e-5:
+                skipped_files.append(rp.name)
+                if progress_cb:
+                    progress_cb({"stage": "slice_warn", "message": f"Skipped near-silent/too-short file {rp.name}"})
+                continue
+
             chunks = _slice_by_energy_vad(
                 audio_48k,
                 sr=48000,
@@ -225,6 +338,18 @@ class DatasetProject:
                 max_sec=max_sec,
                 silence_db=silence_db,
             )
+            # Adaptive fallback on quiet or short clips so valid recordings never vanish
+            if not chunks:
+                chunks = _slice_by_energy_vad(
+                    audio_48k,
+                    sr=48000,
+                    min_sec=min(min_sec, 0.8),
+                    max_sec=max_sec,
+                    silence_db=silence_db - 12.0,
+                )
+            if not chunks and len(audio_48k) <= int(max_sec * 48000):
+                chunks = [audio_48k.copy()]
+
             for ch in chunks:
                 clip_idx += 1
                 cid = f"clip_{clip_idx:04d}"
@@ -257,9 +382,18 @@ class DatasetProject:
                     )
                 )
 
+        if not clips:
+            raise RuntimeError(
+                "No usable speech/singing segments were found in the uploaded audio"
+                + (f" (skipped: {', '.join(skipped_files)})." if skipped_files else ".")
+            )
+
         self.save_clips(clips)
         if progress_cb:
-            progress_cb({"stage": "slice_done", "message": f"Created {len(clips)} clips (48 kHz + 22.05 kHz)", "progress": 1.0})
+            msg = f"Created {len(clips)} clips (48 kHz + 22.05 kHz)"
+            if skipped_files:
+                msg += f" | skipped {len(skipped_files)} file(s)"
+            progress_cb({"stage": "slice_done", "message": msg, "progress": 1.0})
         return clips
 
     def transcribe_and_score(
@@ -273,13 +407,20 @@ class DatasetProject:
     ) -> list[DatasetClip]:
         """Auto-transcribe clips with cross-vendor Whisper, check OOV words, and score CTC alignment."""
         clips = self.load_clips()
+        if not clips:
+            raise RuntimeError("No sliced clips found. Run Auto-Slice (Step 2) first.")
         total = max(len(clips), 1)
         hallucinations = {
             "thank you.",
+            "thank you",
             "thank you for watching.",
             "thanks for watching.",
+            "thanks for watching",
             "subtitles by",
             "you",
+            "...",
+            "bye.",
+            "mbc",
         }
 
         for i, c in enumerate(clips):
@@ -297,6 +438,7 @@ class DatasetProject:
                 c.enabled = False
             elif c.text.strip().lower() in hallucinations:
                 flags.append("hallucination")
+                c.enabled = False
 
             oov = parser.find_oov_words(c.text)
             c.oov_words = oov
@@ -311,9 +453,12 @@ class DatasetProject:
                         c.align_score = round(float(score), 3)
                         if score < -3.5:
                             flags.append("low_alignment")
+                        if score < -6.5:
+                            c.enabled = False
                 except Exception:
                     c.align_score = -99.0
                     flags.append("low_alignment")
+                    c.enabled = False
 
             c.flags = flags
             if progress_cb:
@@ -324,6 +469,17 @@ class DatasetProject:
                         "progress": (i + 1) / total,
                     }
                 )
+
+        # Safety guard: never auto-disable every clip if at least one clip got non-empty text
+        if clips and not any(c.enabled for c in clips):
+            texted = [c for c in clips if c.text.strip()] or clips
+            best = sorted(
+                texted,
+                key=lambda x: (x.align_score if x.align_score is not None else -10.0, x.duration_sec),
+                reverse=True,
+            )[: max(1, min(3, len(texted)))]
+            for b in best:
+                b.enabled = True
 
         self.save_clips(clips)
         return clips

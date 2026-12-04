@@ -27,7 +27,12 @@ from talknet2.audio.pitch import PitchExtractor, PitchResult
 from talknet2.config import ROOT_DIR, AppConfig
 from talknet2.device import empty_cache, get_system_info, select_device
 from talknet2.model_manager import ModelManager, VoiceModelInfo
-from talknet2.models.aligner import QuartzNetAligner, load_aligner, rescale_durations
+from talknet2.models.aligner import (
+    QuartzNetAligner,
+    load_aligner,
+    rescale_durations,
+    stabilize_sustained_diphthongs,
+)
 from talknet2.models.bigvgan import BigVGAN48kVocoder
 from talknet2.models.hifigan import HiFiGANVocoder
 from talknet2.models.novasr import NovaSRUpsampler
@@ -89,7 +94,8 @@ class SynthesisRequest:
     autotune: AutotuneSettings = field(default_factory=AutotuneSettings)
     use_srec: bool = False  # GPU/XPU VQGAN metallic-noise reduction (22.05 kHz voices)
     use_superres: bool = True  # super-res when RVC is off and voice is 22.05 kHz
-    superres_mode: str = "hifisr"  # hifisr (32kHz) | novasr (48kHz) | off
+    superres_mode: str = "novasr"  # novasr (48kHz default) | hifisr (32kHz legacy) | off
+    fix_ay_diphthongs: bool = True  # stabilize sustained EY/AY diphthongs against "ee" collapse
     denoise_strength: float = 35.0
     normalize_output: bool = True
     rvc: RVCSettings = field(default_factory=RVCSettings)
@@ -348,6 +354,15 @@ class ControllableTalkNet2:
         data, _ = save_audio_bytes(wav, sr, fmt="wav")
         return data
 
+    def invalidate_voice_cache(self, voice_id: Optional[str] = None) -> None:
+        """Clear cached voice weights (e.g. after retraining or model meta updates)."""
+        with self._lock:
+            if voice_id is None:
+                self._voice_cache.clear()
+            else:
+                self._voice_cache.pop(voice_id, None)
+            empty_cache(self.device)
+
     def _get_cached_durations(self, audio_22k: np.ndarray, ahash: str, token_ids: list[int]) -> tuple[np.ndarray, float]:
         tok_key = ",".join(str(x) for x in token_ids)
         key = f"{ahash}|{tok_key}"
@@ -395,11 +410,20 @@ class ControllableTalkNet2:
         with torch.inference_mode():
             if req.disable_reference:
                 t0 = time.perf_counter()
-                mel, _, f0_pred = bundle.spect.generate_spectrogram(
+                mel, durs_pred, f0_pred = bundle.spect.generate_spectrogram(
                     tokens=tokens_t,
                     speed=req.speed,
                     pitch_shift_semitones=req.pitch_shift_semitones,
                 )
+                if req.fix_ay_diphthongs and bundle.durs is not None and bundle.pitch is not None:
+                    durs_dra = durs_pred[0].detach().cpu().numpy().astype(np.int64)
+                    stab_toks, stab_durs = stabilize_sustained_diphthongs(
+                        token_ids, durs_dra, bundle.spect.vocab.labels, frame_rate_hz=voice_fps
+                    )
+                    if len(stab_toks) != len(token_ids):
+                        stab_toks_t = torch.tensor(stab_toks, dtype=torch.long, device=self.device).unsqueeze(0)
+                        stab_durs_t = torch.from_numpy(stab_durs).long().view(1, -1).to(self.device)
+                        mel = bundle.spect.force_spectrogram(tokens=stab_toks_t, durs=stab_durs_t, f0=f0_pred)
                 f0_target_np = f0_pred[0].detach().cpu().numpy().astype(np.float32)
                 timings["talknet"] = round((time.perf_counter() - t0) * 1000.0, 1)
             else:
@@ -473,9 +497,16 @@ class ControllableTalkNet2:
                 f0_target_np = f0_np
 
                 t0 = time.perf_counter()
+                toks_for_spect = tokens_t
+                if req.fix_ay_diphthongs:
+                    stab_toks, durs_np = stabilize_sustained_diphthongs(
+                        token_ids, durs_np, bundle.spect.vocab.labels, frame_rate_hz=voice_fps
+                    )
+                    if len(stab_toks) != len(token_ids):
+                        toks_for_spect = torch.tensor(stab_toks, dtype=torch.long, device=self.device).unsqueeze(0)
                 durs_t = torch.from_numpy(durs_np).long().view(1, -1).to(self.device)
                 f0_t = torch.from_numpy(f0_np).float().view(1, -1).to(self.device)
-                mel = bundle.spect.force_spectrogram(tokens=tokens_t, durs=durs_t, f0=f0_t)
+                mel = bundle.spect.force_spectrogram(tokens=toks_for_spect, durs=durs_t, f0=f0_t)
                 timings["talknet"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
             # 4) Vocoding (Native 48 kHz BigVGAN OR 22.05 kHz HiFi-GAN / ONNX / srec)
@@ -539,7 +570,7 @@ class ControllableTalkNet2:
             timings["autotune_post"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
         # 7) RVC v2 Enhancement (40/48kHz neural timbre + Direct F0 Lock) OR Super-Resolution (22k -> 48k NovaSR / 32k HiFi-SR)
-        sr_mode = (req.superres_mode or "hifisr").strip().lower()
+        sr_mode = (req.superres_mode or "novasr").strip().lower()
         if use_rvc:
             t0 = time.perf_counter()
             audio, out_sr = self.get_rvc_engine().convert(
@@ -602,6 +633,7 @@ class ControllableTalkNet2:
                     "use_srec": req.use_srec,
                     "use_superres": req.use_superres,
                     "superres_mode": sr_mode,
+                    "fix_ay_diphthongs": req.fix_ay_diphthongs,
                     "rvc": asdict(rvc_settings),
                 },
             }

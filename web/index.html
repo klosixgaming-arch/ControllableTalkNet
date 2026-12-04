@@ -4,6 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ControllableTalkNet 2.0 Studio</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("ctn2_theme") || "system";
+        if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -21,7 +29,14 @@
       <button class="tab" data-tab="batch">Batch Script</button>
       <button class="tab" data-tab="models">Models &amp; System</button>
     </nav>
-    <div class="hw-pill" id="hw-pill" title="Active compute device">Detecting hardware...</div>
+    <div class="topbar-right">
+      <select id="theme-select" class="input input-sm theme-select" title="Color Theme">
+        <option value="system" selected>Theme: System</option>
+        <option value="light">Theme: Light</option>
+        <option value="dark">Theme: Dark</option>
+      </select>
+      <div class="hw-pill" id="hw-pill" title="Active compute device">Detecting hardware...</div>
+    </div>
   </header>
 
   <div id="hw-warnings" class="warn-banner hidden"></div>
@@ -139,11 +154,11 @@
                   <option value="mp3">MP3</option>
                 </select>
                 <select id="out-sr" class="input input-sm">
-                  <option value="">Native SR</option>
-                  <option value="22050">22.05 kHz</option>
-                  <option value="32000">32 kHz</option>
+                  <option value="48000" selected>48 kHz (Default)</option>
+                  <option value="">Native Model SR</option>
                   <option value="44100">44.1 kHz</option>
-                  <option value="48000">48 kHz</option>
+                  <option value="32000">32 kHz</option>
+                  <option value="22050">22.05 kHz</option>
                 </select>
                 <button id="btn-generate" class="btn btn-primary btn-lg grow">Generate Voice</button>
               </div>
@@ -180,6 +195,9 @@
                   </select>
                 </label>
                 <div class="hint" id="superres-note">Applies to 22.05 kHz voices when RVC is off.</div>
+                <label class="check" title="Fixes classic TalkNet bug where held AY/EY syllables collapse into an 'ee' sound.">
+                  <input type="checkbox" id="chk-fix-ay" checked /> Fix AY/EY -&gt; "ee" diphthong glitch
+                </label>
                 <label class="check"><input type="checkbox" id="chk-norm" checked /> Loudness Normalize</label>
 
                 <hr class="divider" />
@@ -220,6 +238,13 @@
     <!-- ==================== TAB 2: EASY TRAIN WIZARD ==================== -->
     <section id="tab-train" class="tab-panel">
       <div class="train-layout">
+        <div class="stepper-bar" id="train-stepper">
+          <div class="step-chip" id="step-chip-1"><span>1. Audio Files</span><span>--</span></div>
+          <div class="step-chip" id="step-chip-2"><span>2. 48 kHz Clips</span><span>--</span></div>
+          <div class="step-chip" id="step-chip-3"><span>3. Transcripts</span><span>--</span></div>
+          <div class="step-chip" id="step-chip-4"><span>4. Quality Tier</span><span>--</span></div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <h2>Step 1. Voice Dataset &amp; Audio Upload</h2>
@@ -234,8 +259,12 @@
             <input type="file" id="train-file-input" accept="audio/*" multiple hidden />
             <span>Drop voice recordings here (any format, any length) or <strong>click to select files</strong></span>
           </div>
-          <div id="train-stats-bar" class="stats-bar mt-sm">Upload raw audio to begin. Master clips stay at 48 kHz for Native 48 kHz TalkNet &amp; RVC (and 22.05 kHz for legacy TalkNet).</div>
+          <div id="train-stats-bar" class="stats-bar mt-sm">Upload raw audio to begin. Master clips stay at 48 kHz for Native 48 kHz TalkNet &amp; RVC.</div>
           <div id="train-warnings" class="warn-inline hidden"></div>
+          <div class="field-row wrap mt-md">
+            <button id="btn-train-auto" class="btn btn-auto-train btn-lg">1-Click Auto-Prepare &amp; Train (48 kHz)</button>
+            <span class="hint">Automatically slices 48 kHz clips, transcribes with Whisper, cleans bad clips, and trains using Step 4 settings!</span>
+          </div>
         </div>
 
         <div class="card">
@@ -253,6 +282,7 @@
           <div class="card-head">
             <h2>Step 3. Review Clips &amp; Fix Transcripts</h2>
             <div class="btn-group">
+              <button id="btn-train-autoclean" class="btn btn-secondary btn-sm">Auto-Clean Bad Clips</button>
               <button id="btn-train-reload-clips" class="btn btn-ghost btn-sm">Reload</button>
               <button id="btn-train-save-clips" class="btn btn-primary btn-sm">Save Edits</button>
             </div>
@@ -278,7 +308,7 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>Step 4. Train Model (TalkNet + RVC v2)</h2>
+            <h2>Step 4. Train Model (48 kHz Studio Default)</h2>
           </div>
           <div class="controls-grid">
             <label>Training Mode
@@ -286,7 +316,7 @@
                 <option value="talknet_and_rvc" selected>TalkNet + RVC v2 (Best All-Around Voice)</option>
                 <option value="singer_and_rvc">TalkNetSinger + RVC v2 (Best for Singing)</option>
                 <option value="rvc_only">RVC v2 Only (Fastest, No Transcripts Needed)</option>
-                <option value="talknet_only">TalkNet Only (Classic .nemo)</option>
+                <option value="talknet_only">TalkNet Only (.nemo)</option>
                 <option value="singer_only">TalkNetSinger Only (.nemo)</option>
               </select>
             </label>
@@ -314,16 +344,23 @@
                 <option value="40000">40 kHz (Standard RVC v2)</option>
               </select>
             </label>
-            <label>TalkNet Batch Size
-              <input type="number" id="train-batch" class="input" value="16" min="1" max="64" />
+            <label title="0 picks a safe batch size automatically for Intel Arc shared memory, NVIDIA, AMD, or CPU.">
+              TalkNet Batch Size (0 = Auto)
+              <input type="number" id="train-batch" class="input" value="0" min="0" max="64" />
             </label>
-            <label>RVC Batch Size
-              <input type="number" id="train-rvc-batch" class="input" value="4" min="1" max="32" />
+            <label title="0 picks a safe RVC batch size automatically for your GPU/CPU memory.">
+              RVC Batch Size (0 = Auto)
+              <input type="number" id="train-rvc-batch" class="input" value="0" min="0" max="32" />
             </label>
           </div>
-          <div class="field-row mt-md">
-            <button id="btn-train-start" class="btn btn-primary btn-lg">Start Training</button>
+          <div class="field-row wrap mt-md">
+            <button id="btn-train-start" class="btn btn-primary btn-lg">Start Training (Using Clips Above)</button>
             <button id="btn-train-cancel" class="btn btn-danger hidden">Cancel Job</button>
+          </div>
+
+          <div id="train-complete-banner" class="success-banner hidden">
+            <span id="train-complete-msg">Training complete! Your 48 kHz voice is ready.</span>
+            <button id="btn-test-trained" class="btn btn-primary btn-sm">Test Trained Voice Now</button>
           </div>
 
           <div id="train-progress-box" class="progress-box mt-md hidden">

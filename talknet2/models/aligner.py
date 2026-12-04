@@ -117,6 +117,60 @@ def rescale_durations(durs_src: np.ndarray, target_total_frames: int) -> np.ndar
     return out
 
 
+_DIPHTHONG_NUCLEI = {
+    "EY": "EH",
+    "AY": "AA",
+}
+
+
+def stabilize_sustained_diphthongs(
+    token_ids: list[int],
+    durs: np.ndarray,
+    vocab_labels: list[str],
+    frame_rate_hz: float,
+    threshold_sec: float = 0.30,
+    tail_sec: float = 0.20,
+) -> tuple[list[int], np.ndarray]:
+    """
+    Prevent sustained EY/AY diphthongs from collapsing into the off-glide ("ee" / IY) artifact.
+
+    For sustained vowels (>= threshold_sec), anchors the initial open nucleus (EH for EY, AA for AY)
+    while reserving only the final ~tail_sec for the diphthong off-glide, keeping total duration exact.
+    """
+    durs_arr = np.asarray(durs, dtype=np.int64).reshape(-1)
+    if len(durs_arr) != 2 * len(token_ids) + 1 or not token_ids:
+        return list(token_ids), durs_arr
+
+    label2id = {lbl: idx for idx, lbl in enumerate(vocab_labels)}
+    min_span = max(18, int(round(float(threshold_sec) * float(frame_rate_hz))))
+    target_tail = max(14, int(round(float(tail_sec) * float(frame_rate_hz))))
+
+    new_tokens: list[int] = []
+    new_durs: list[int] = [int(durs_arr[0])]
+    changed = False
+
+    for i, tok in enumerate(token_ids):
+        d_tok = int(durs_arr[2 * i + 1])
+        d_blank = int(durs_arr[2 * i + 2])
+        span = d_tok + d_blank
+        lbl = vocab_labels[tok] if 0 <= tok < len(vocab_labels) else ""
+        nuc_lbl = _DIPHTHONG_NUCLEI.get(lbl)
+        if nuc_lbl and span >= min_span and nuc_lbl in label2id:
+            nuc_id = label2id[nuc_lbl]
+            tail = min(target_tail, span // 2)
+            lead = span - tail
+            new_tokens.extend([nuc_id, int(tok)])
+            new_durs.extend([1, max(0, lead - 1), 1, max(0, tail - 1)])
+            changed = True
+        else:
+            new_tokens.append(int(tok))
+            new_durs.extend([d_tok, d_blank])
+
+    if not changed:
+        return list(token_ids), durs_arr
+    return new_tokens, np.asarray(new_durs, dtype=np.int64)
+
+
 class QuartzNetAligner(nn.Module):
     """Plain-PyTorch EncDecCTCModel for `asr_talknet_aligner` (runs on GPU/XPU/ROCm/CPU)."""
 

@@ -22,7 +22,12 @@ from talknet2.pipeline import ControllableTalkNet2, SynthesisRequest
 from talknet2.rvc.inference import RVCSettings
 from talknet2.training.dataset_prep import DatasetClip, DatasetProject
 from talknet2.training.jobs import TrainingJobManager
-from talknet2.training.talknet_trainer import PRESETS, TalkNetTrainConfig, train_voice_pipeline
+from talknet2.training.talknet_trainer import (
+    PRESETS,
+    TalkNetTrainConfig,
+    auto_prepare_and_train,
+    train_voice_pipeline,
+)
 
 # Global engine & job manager (lazy-initialized on first request / startup)
 _engine: Optional[ControllableTalkNet2] = None
@@ -341,7 +346,8 @@ class SynthesizePayload(BaseModel):
     autotune: AutotunePayload = Field(default_factory=AutotunePayload)
     use_srec: bool = False
     use_superres: bool = True
-    superres_mode: str = "hifisr"
+    superres_mode: str = "novasr"
+    fix_ay_diphthongs: bool = True
     denoise_strength: float = 35.0
     normalize_output: bool = True
     rvc: RVCPayload = Field(default_factory=RVCPayload)
@@ -367,6 +373,7 @@ def api_synthesize(body: SynthesizePayload):
             use_srec=body.use_srec,
             use_superres=body.use_superres,
             superres_mode=body.superres_mode,
+            fix_ay_diphthongs=body.fix_ay_diphthongs,
             denoise_strength=body.denoise_strength,
             normalize_output=body.normalize_output,
             rvc=RVCSettings(**body.rvc.model_dump()),
@@ -401,7 +408,8 @@ class BatchRequest(BaseModel):
     pitch_shift_semitones: float = 0.0
     use_srec: bool = False
     use_superres: bool = True
-    superres_mode: str = "hifisr"
+    superres_mode: str = "novasr"
+    fix_ay_diphthongs: bool = True
     rvc: RVCPayload = Field(default_factory=RVCPayload)
     output_format: str = "wav"
 
@@ -425,6 +433,7 @@ def api_batch(body: BatchRequest):
                 use_srec=body.use_srec,
                 use_superres=body.use_superres,
                 superres_mode=body.superres_mode,
+                fix_ay_diphthongs=body.fix_ay_diphthongs,
                 rvc=RVCSettings(**body.rvc.model_dump()),
                 output_format=body.output_format,
             )
@@ -488,6 +497,14 @@ def _get_project(name: str) -> DatasetProject:
     return DatasetProject(Path(eng.config.training_dir), name)
 
 
+def _proj_stats(eng: ControllableTalkNet2, proj: DatasetProject) -> dict[str, Any]:
+    info = eng.system_info()
+    return proj.get_stats(
+        device_mem_gb=info.get("active_memory_gb"),
+        is_shared_mem=bool(info.get("is_shared_memory", False)),
+    )
+
+
 @app.get("/api/train/projects")
 def api_list_projects():
     eng = get_engine()
@@ -496,12 +513,13 @@ def api_list_projects():
     projs = []
     for d in sorted(troot.iterdir()):
         if d.is_dir():
-            projs.append(DatasetProject(troot, d.name).get_stats())
+            projs.append(_proj_stats(eng, DatasetProject(troot, d.name)))
     return {"projects": projs}
 
 
 @app.post("/api/train/projects/{name}/upload")
 async def api_train_upload(name: str, files: list[UploadFile] = File(...)):
+    eng = get_engine()
     proj = _get_project(name)
     saved = []
     for f in files:
@@ -509,7 +527,7 @@ async def api_train_upload(name: str, files: list[UploadFile] = File(...)):
             continue
         p = proj.save_raw_file(f.filename, await f.read())
         saved.append(p.name)
-    return {"saved": saved, "stats": proj.get_stats()}
+    return {"saved": saved, "stats": _proj_stats(eng, proj)}
 
 
 class SlicePayload(BaseModel):
@@ -520,6 +538,7 @@ class SlicePayload(BaseModel):
 
 @app.post("/api/train/projects/{name}/slice")
 def api_train_slice(name: str, body: SlicePayload):
+    eng = get_engine()
     proj = _get_project(name)
     try:
         st = _jobs.start_job(
@@ -527,7 +546,7 @@ def api_train_slice(name: str, body: SlicePayload):
             proj.slug,
             lambda cb, _ev: {
                 "clips": len(proj.slice_all_raw(body.min_sec, body.max_sec, body.silence_db, cb)),
-                "stats": proj.get_stats(),
+                "stats": _proj_stats(eng, proj),
             },
         )
         return {"job_id": st.job_id, "status": st.status}
@@ -556,7 +575,7 @@ def api_train_transcribe(name: str, body: TranscribeDatasetPayload):
             whisper_model=body.whisper_model,
             progress_cb=cb,
         )
-        return {"clips": len(clips), "stats": proj.get_stats()}
+        return {"clips": len(clips), "stats": _proj_stats(eng, proj)}
 
     try:
         st = _jobs.start_job("transcribe", proj.slug, run)
@@ -567,8 +586,18 @@ def api_train_transcribe(name: str, body: TranscribeDatasetPayload):
 
 @app.get("/api/train/projects/{name}/clips")
 def api_train_get_clips(name: str):
+    eng = get_engine()
     proj = _get_project(name)
-    return {"stats": proj.get_stats(), "clips": [asdict(c) for c in proj.load_clips()]}
+    return {"stats": _proj_stats(eng, proj), "clips": [asdict(c) for c in proj.load_clips()]}
+
+
+@app.post("/api/train/projects/{name}/auto-clean")
+def api_train_auto_clean(name: str):
+    eng = get_engine()
+    proj = _get_project(name)
+    res = proj.auto_clean_clips()
+    res["stats"] = _proj_stats(eng, proj)
+    return res
 
 
 class ClipPatchItem(BaseModel):
@@ -599,7 +628,7 @@ def api_train_update_clips(name: str, body: ClipsUpdatePayload):
                 flags.append("oov")
             c.flags = flags
     proj.save_clips(list(existing.values()))
-    return {"stats": proj.get_stats()}
+    return {"stats": _proj_stats(eng, proj)}
 
 
 @app.get("/api/train/projects/{name}/clip/{filename}")
@@ -621,19 +650,16 @@ class StartTrainPayload(BaseModel):
     durs_epochs: int = 0
     pitch_epochs: int = 0
     spect_epochs: int = 0
-    batch_size: int = 16
+    batch_size: int = 0  # 0 = hardware-auto
     learning_rate: float = 5e-4
     warmstart_voice_id: Optional[str] = None
     rvc_sample_rate: int = 48000
     rvc_epochs: int = 0
-    rvc_batch_size: int = 4
+    rvc_batch_size: int = 0  # 0 = hardware-auto
 
 
-@app.post("/api/train/projects/{name}/start")
-def api_train_start(name: str, body: StartTrainPayload):
-    eng = get_engine()
-    proj = _get_project(name)
-    tcfg = TalkNetTrainConfig(
+def _build_train_cfg(body: StartTrainPayload) -> TalkNetTrainConfig:
+    return TalkNetTrainConfig(
         mode=body.mode,
         preset=body.preset,
         talknet_sample_rate=body.talknet_sample_rate,
@@ -648,8 +674,15 @@ def api_train_start(name: str, body: StartTrainPayload):
         rvc_batch_size=body.rvc_batch_size,
     )
 
+
+@app.post("/api/train/projects/{name}/start")
+def api_train_start(name: str, body: StartTrainPayload):
+    eng = get_engine()
+    proj = _get_project(name)
+    tcfg = _build_train_cfg(body)
+
     def run(cb, cancel_ev):
-        return train_voice_pipeline(
+        res = train_voice_pipeline(
             project=proj,
             voice_name=body.voice_name,
             output_models_dir=Path(eng.config.models_dir),
@@ -661,6 +694,39 @@ def api_train_start(name: str, body: StartTrainPayload):
             progress_cb=cb,
             cancel_event=cancel_ev,
         )
+        eng.invalidate_voice_cache(proj.slug)
+        return res
+
+    try:
+        st = _jobs.start_job("train", proj.slug, run)
+        return {"job_id": st.job_id, "status": st.status}
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/api/train/projects/{name}/auto-train")
+def api_train_auto(name: str, body: StartTrainPayload):
+    eng = get_engine()
+    proj = _get_project(name)
+    tcfg = _build_train_cfg(body)
+
+    def run(cb, cancel_ev):
+        res = auto_prepare_and_train(
+            project=proj,
+            voice_name=body.voice_name,
+            output_models_dir=Path(eng.config.models_dir),
+            model_manager=eng.models,
+            parser=eng.parser,
+            device=eng.device,
+            cache_dir=Path(eng.config.cache_dir),
+            train_cfg=tcfg,
+            whisper_model=eng.config.whisper_model,
+            whisper_getter=eng.get_whisper,
+            progress_cb=cb,
+            cancel_event=cancel_ev,
+        )
+        eng.invalidate_voice_cache(proj.slug)
+        return res
 
     try:
         st = _jobs.start_job("train", proj.slug, run)

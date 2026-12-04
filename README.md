@@ -17,8 +17,11 @@ Modernized, fast, cross-vendor fork of [SortAnon/ControllableTalkNet](https://gi
 - **Fairseq-Free RVC v2 Integration (Inference + Training):**
   - Uses Hugging Face `transformers` ContentVec (`lengyue233/content-vec-best`) and shared RMVPE.
   - **Direct F0 Lock for Singing:** Feeds TalkNet's exact target/autotuned melody F0 directly into RVC's 40/48 kHz NSF-HiFiGAN vocoder for crisp timbre and locked pitch.
-- **Easy Train Voice Wizard:**
-  - Upload raw recordings -> VAD auto-slice (preserving **48 kHz** master clips for RVC and **22.05 kHz** clips for TalkNet) -> cross-vendor Whisper transcription + CTC alignment quality check -> review/edit table -> train **TalkNet + RVC**, **TalkNetSinger + RVC**, **RVC Only**, or **TalkNet Only**.
+- **Easy Train Voice Wizard (Foolproof 48 kHz Default):**
+  - Upload raw recordings -> **1-Click Auto-Prepare & Train (48 kHz)** automatically handles DC/rumble cleanup, VAD slicing (`wavs_48k/` + `wavs_22k/`), Whisper transcription, CTC alignment scoring, bad-clip filtering, hardware-safe batch sizing, atomic checkpoints, and trains **Native 48 kHz TalkNet/TalkNetSinger + 48 kHz RVC v2** automatically.
+- **System Light & Dark Mode + AY/EY Diphthong Fix:**
+  - Studio UI follows Windows/Linux OS `prefers-color-scheme` automatically by default with manual **System / Light / Dark** switcher.
+  - Built-in pronunciation fixes and sustained diphthong stabilization prevent `AY`/`EY` syllables from collapsing into `"ee"` (`IY`) in both TTS and singing.
 
 ## Quick Start
 

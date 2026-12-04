@@ -36,6 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Upscaler for 22.05 kHz voices when RVC is off: novasr (48kHz), hifisr (32kHz), or off.",
     )
     p.add_argument("--no-superres", action="store_true", help="Disable super-resolution for 22.05 kHz voices.")
+    p.add_argument("--no-fix-ay", action="store_true", help="Disable automatic AY/EY -> 'ee' diphthong stabilization.")
 
     # Singing autotune options
     p.add_argument("--autotune", action="store_true", help="Enable singing-grade F0 autotune.")
@@ -96,6 +97,7 @@ def main() -> None:
         use_srec=use_srec,
         use_superres=not args.no_superres and args.superres_mode != "off",
         superres_mode="off" if args.no_superres else args.superres_mode,
+        fix_ay_diphthongs=not args.no_fix_ay,
         rvc=RVCSettings(
             enabled=args.rvc or bool(args.rvc_model),
             model_path=args.rvc_model,

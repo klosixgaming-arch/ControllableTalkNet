@@ -301,6 +301,23 @@ def make_vocab(
     raise ValueError(f"Unsupported vocab notation: {notation}")
 
 
+BUILTIN_PRONUNCIATION_FIXES: dict[str, str] = {
+    # Fix CMUdict defaults where "-day" / "-ay" words are mapped to "IY" ("ee") instead of "EY"
+    "MONDAY": "M AH1 N D EY2",
+    "MONDAYS": "M AH1 N D EY2 Z",
+    "TUESDAY": "T UW1 Z D EY2",
+    "TUESDAYS": "T UW1 Z D EY2 Z",
+    "WEDNESDAY": "W EH1 N Z D EY2",
+    "WEDNESDAYS": "W EH1 N Z D EY2 Z",
+    "FRIDAY": "F R AY1 D EY2",
+    "FRIDAYS": "F R AY1 D EY2 Z",
+    "SATURDAY": "S AE1 T ER0 D EY2",
+    "SATURDAYS": "S AE1 T ER0 D EY2 Z",
+    "ASSAY": "AE0 S EY1",
+    "BARCLAYS": "B AA1 R K L EY0 Z",
+}
+
+
 class ArpabetTextParser:
     """Exact ControllableTalkNet text -> token_ids + ARPAbet preview, plus dictionary & OOV tooling."""
 
@@ -336,8 +353,7 @@ class ArpabetTextParser:
             lines = [f"{k}  {v}\n" for k, v in sorted(self.arpadict.items())]
             self.dict_path.write_text("".join(lines), encoding="utf-8")
 
-    def find_oov_words(self, text: str) -> list[str]:
-        """Return words not in horsewords.clean or CMUdict (for Train tab pronunciation review)."""
+    def _get_cmudict_words(self) -> set[str]:
         if self._cmudict_words is None:
             _ensure_nltk_resources()
             try:
@@ -346,6 +362,11 @@ class ArpabetTextParser:
                 self._cmudict_words = {k.upper() for k in cmudict.dict().keys()}
             except Exception:
                 self._cmudict_words = set()
+        return self._cmudict_words
+
+    def find_oov_words(self, text: str) -> list[str]:
+        """Return words not in horsewords.clean, builtin fixes, or CMUdict (for Train tab pronunciation review)."""
+        cmu_words = self._get_cmudict_words()
         # Strip inline {ARPABET}
         clean = re.sub(r"\{[^}]*\}", " ", text)
         words = re.findall(r"[A-Za-z][A-Za-z'-]*", clean)
@@ -356,9 +377,38 @@ class ArpabetTextParser:
             if wu in seen:
                 continue
             seen.add(wu)
-            if wu not in self.arpadict and wu not in self._cmudict_words:
+            if (
+                wu not in self.arpadict
+                and wu not in BUILTIN_PRONUNCIATION_FIXES
+                and wu not in cmu_words
+                and self._normalize_stretched_oov(wu) is None
+            ):
                 oov.append(w)
         return oov
+
+    def _normalize_stretched_oov(self, word_upper: str) -> Optional[str]:
+        """Recover base word when singing lyrics stretch letters (e.g. sayyy -> SAY, staaay -> STAY, feeeel -> FEEL)."""
+        if not word_upper.isalpha() or len(word_upper) < 3:
+            return None
+        cmu_words = self._get_cmudict_words()
+        if word_upper in self.arpadict or word_upper in BUILTIN_PRONUNCIATION_FIXES or word_upper in cmu_words:
+            return None
+
+        c_tri = re.sub(r"([A-Z])\1{2,}", r"\1\1", word_upper)
+        c_tri1 = re.sub(r"([A-Z])\1{2,}", r"\1", word_upper)
+        c_trail = re.sub(r"([A-Z])\1+$", r"\1", word_upper)
+        c_all = re.sub(r"([A-Z])\1+", r"\1", word_upper)
+        c_mix = re.sub(r"([A-Z])\1+$", r"\1", c_tri1)
+
+        candidates: list[str] = []
+        for cand in (c_tri, c_tri1, c_trail, c_all, c_mix):
+            if cand != word_upper and cand not in candidates:
+                candidates.append(cand)
+
+        for cand in candidates:
+            if cand in self.arpadict or cand in BUILTIN_PRONUNCIATION_FIXES or cand in cmu_words:
+                return cand
+        return None
 
     def _replace_words(self, text: str) -> str:
         # Preserve existing inline {ARPABET} blocks verbatim
@@ -373,6 +423,17 @@ class ArpabetTextParser:
                 wu = tok.upper()
                 if wu in self.arpadict:
                     tokens[i] = "{" + self.arpadict[wu] + "}"
+                elif wu in BUILTIN_PRONUNCIATION_FIXES:
+                    tokens[i] = "{" + BUILTIN_PRONUNCIATION_FIXES[wu] + "}"
+                else:
+                    base = self._normalize_stretched_oov(wu)
+                    if base:
+                        if base in self.arpadict:
+                            tokens[i] = "{" + self.arpadict[base] + "}"
+                        elif base in BUILTIN_PRONUNCIATION_FIXES:
+                            tokens[i] = "{" + BUILTIN_PRONUNCIATION_FIXES[base] + "}"
+                        else:
+                            tokens[i] = base.lower()
             out.append("".join(tokens))
         return "".join(out)
 

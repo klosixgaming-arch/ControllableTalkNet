@@ -20,7 +20,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from talknet2.audio.io import load_audio, resample_audio
 from talknet2.audio.pitch import PitchExtractor
-from talknet2.device import empty_cache
+from talknet2.device import empty_cache, get_system_info
 from talknet2.model_manager import SHARED_DRIVE_IDS, ModelManager
 from talknet2.models.aligner import QuartzNetAligner, load_aligner, rescale_durations
 from talknet2.models.talknet import (
@@ -46,13 +46,13 @@ class TalkNetTrainConfig:
     durs_epochs: int = 15
     pitch_epochs: int = 35
     spect_epochs: int = 120
-    batch_size: int = 16
+    batch_size: int = 0  # 0 = auto-safe for Intel Arc XPU / NVIDIA / AMD / CPU
     learning_rate: float = 5e-4
     min_learning_rate: float = 3e-6
     warmstart_voice_id: Optional[str] = None  # optional existing local voice to fine-tune from!
     rvc_sample_rate: int = 48000
     rvc_epochs: int = 100
-    rvc_batch_size: int = 4
+    rvc_batch_size: int = 0  # 0 = auto-safe
 
 
 PRESETS: dict[str, dict[str, int]] = {
@@ -299,6 +299,9 @@ def _run_train_loop(
     model.to(device).train()
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-6)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=min_lr)
+    cur_bs = int(dl.batch_size or 8)
+    best_loss = float("inf")
+    best_sd: Optional[dict[str, torch.Tensor]] = None
 
     for epoch in range(1, epochs + 1):
         if cancel_event and cancel_event.is_set():
@@ -309,17 +312,37 @@ def _run_train_loop(
         for batch in dl:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Training cancelled by user")
-            opt.zero_grad(set_to_none=True)
-            loss = step_fn(model, batch)
-            if torch.isnan(loss) or torch.isinf(loss):
-                continue
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            total_loss += float(loss.item())
-            n_b += 1
+            try:
+                opt.zero_grad(set_to_none=True)
+                loss = step_fn(model, batch)
+                if torch.isnan(loss) or torch.isinf(loss):
+                    continue
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                total_loss += float(loss.item())
+                n_b += 1
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower():
+                    opt.zero_grad(set_to_none=True)
+                    empty_cache(device)
+                    if cur_bs > 1:
+                        cur_bs = max(1, cur_bs // 2)
+                        dl = DataLoader(dl.dataset, batch_size=cur_bs, shuffle=True, collate_fn=dl.collate_fn)
+                    if progress_cb:
+                        progress_cb(
+                            {
+                                "stage": stage_name,
+                                "message": f"{stage_name} OOM caught; lowered batch size to {cur_bs} and cleared cache.",
+                            }
+                        )
+                    continue
+                raise
         sched.step()
         avg_loss = total_loss / max(n_b, 1)
+        if epochs >= 5 and n_b > 0 and avg_loss < best_loss:
+            best_loss = avg_loss
+            best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         if progress_cb:
             progress_cb(
                 {
@@ -331,7 +354,69 @@ def _run_train_loop(
                     "loss": round(avg_loss, 5),
                 }
             )
+    if best_sd is not None:
+        model.load_state_dict(best_sd)
     model.eval()
+
+
+def _resolve_batch_sizes(
+    train_cfg: TalkNetTrainConfig,
+    n_clips: int,
+    dev: torch.device,
+) -> tuple[int, int]:
+    """Compute safe hardware-aware batch sizes when batch_size/rvc_batch_size <= 0 (Auto)."""
+    sys_info = get_system_info(dev)
+    mem_gb = float(sys_info.get("active_memory_gb") or 0.0)
+    is_shared = bool(sys_info.get("is_shared_memory", False))
+    backend = str(sys_info.get("active_backend", "cpu"))
+
+    if int(train_cfg.batch_size) <= 0:
+        if backend == "cpu" or mem_gb < 8.0:
+            bs = 4
+        elif is_shared or mem_gb < 16.0:
+            bs = 8
+        else:
+            bs = 16
+    else:
+        bs = int(train_cfg.batch_size)
+
+    if int(train_cfg.rvc_batch_size) <= 0:
+        if backend == "cpu" or mem_gb < 8.0:
+            rvc_bs = 2
+        elif is_shared or mem_gb < 16.0:
+            rvc_bs = 4
+        else:
+            rvc_bs = 6
+    else:
+        rvc_bs = int(train_cfg.rvc_batch_size)
+
+    n_safe = max(1, int(n_clips))
+    return max(1, min(bs, n_safe)), max(1, min(rvc_bs, n_safe))
+
+
+def _preflight_check(
+    clips: list[DatasetClip],
+    train_cfg: TalkNetTrainConfig,
+    output_models_dir: Path,
+) -> None:
+    """Validate disk space, clips, and transcripts upfront with clear user-friendly errors."""
+    output_models_dir.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(output_models_dir).free
+    if free_bytes < 500 * 1024 * 1024:
+        free_mb = round(free_bytes / (1024 * 1024))
+        raise RuntimeError(f"Only {free_mb} MB free disk space on model drive; at least 500 MB is needed to train safely.")
+
+    if not clips:
+        raise RuntimeError("No enabled clips in dataset project. Upload and auto-slice audio (or use 1-Click Auto-Train) first.")
+
+    want_talknet = train_cfg.mode in ("talknet_and_rvc", "singer_and_rvc", "talknet_only", "singer_only")
+    if want_talknet:
+        valid_clips = [c for c in clips if c.text.strip()]
+        if not valid_clips:
+            raise RuntimeError(
+                "TalkNet training needs transcripts. Click Auto-Transcribe in Step 2 (or use 1-Click Auto-Train), "
+                "or switch mode to 'RVC v2 Only' if you don't have transcripts."
+            )
 
 
 def train_voice_pipeline(
@@ -355,8 +440,7 @@ def train_voice_pipeline(
     """
     dev = torch.device(device)
     clips = [c for c in project.load_clips() if c.enabled]
-    if not clips:
-        raise RuntimeError("No enabled clips in dataset project. Upload and slice audio first.")
+    _preflight_check(clips, train_cfg, output_models_dir)
 
     # Apply preset overrides if preset specified
     if train_cfg.preset in PRESETS:
@@ -369,6 +453,10 @@ def train_voice_pipeline(
             train_cfg.spect_epochs = p["spect_epochs"]
         if train_cfg.rvc_epochs <= 0:
             train_cfg.rvc_epochs = p["rvc_epochs"]
+
+    resolved_bs, resolved_rvc_bs = _resolve_batch_sizes(train_cfg, len(clips), dev)
+    train_cfg.batch_size = resolved_bs
+    train_cfg.rvc_batch_size = resolved_rvc_bs
 
     def emit(stage: str, msg: str, **extra):
         if progress_cb:
@@ -647,3 +735,72 @@ def train_voice_pipeline(
 
     emit("complete", f"Training complete! Voice '{voice_name}' is ready to use.", progress=1.0)
     return result_info
+
+
+def auto_prepare_and_train(
+    project: DatasetProject,
+    voice_name: str,
+    output_models_dir: Path,
+    model_manager: ModelManager,
+    parser: ArpabetTextParser,
+    device: torch.device | str,
+    cache_dir: Path,
+    train_cfg: TalkNetTrainConfig,
+    language: str = "en",
+    whisper_model: Optional[str] = None,
+    whisper_getter: Optional[Callable[[], Any]] = None,
+    progress_cb: Optional[Callable[[dict], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> dict[str, Any]:
+    """
+    Foolproof 1-Click Auto-Prepare & Train orchestrator:
+    1. Auto-slices uploaded raw recordings into 48 kHz + 22.05 kHz clips if not sliced yet.
+    2. For TalkNet/Singer modes, runs Whisper auto-transcription + alignment check + auto-clean if transcripts are missing.
+    3. Trains native 48 kHz TalkNet/TalkNetSinger and/or 48 kHz RVC v2 automatically with hardware-safe settings.
+    """
+    dev = torch.device(device)
+    clips = project.load_clips()
+    if not clips:
+        if not project.list_raw_files():
+            raise RuntimeError("No audio uploaded yet. Upload raw voice files in Step 1 first.")
+        project.slice_all_raw(progress_cb=progress_cb)
+        clips = project.load_clips()
+
+    want_talknet = train_cfg.mode in ("talknet_and_rvc", "singer_and_rvc", "talknet_only", "singer_only")
+    if want_talknet:
+        enabled = [c for c in clips if c.enabled]
+        transcribed = [c for c in enabled if c.text.strip()]
+        if not enabled or len(transcribed) < max(1, (len(enabled) + 1) // 2):
+            if whisper_getter is not None:
+                whisper = whisper_getter()
+            else:
+                from talknet2.whisper_asr import WhisperTranscriber
+
+                whisper = WhisperTranscriber(device=dev, model_id=whisper_model or "openai/whisper-small")
+            aligner = load_aligner(dev, cache_dir, extra_dirs=model_manager.config.all_model_dirs())
+            try:
+                project.transcribe_and_score(
+                    whisper=whisper,
+                    parser=parser,
+                    aligner=aligner,
+                    language=language,
+                    whisper_model=whisper_model,
+                    progress_cb=progress_cb,
+                )
+            finally:
+                del aligner
+                empty_cache(dev)
+            project.auto_clean_clips()
+
+    return train_voice_pipeline(
+        project=project,
+        voice_name=voice_name,
+        output_models_dir=output_models_dir,
+        model_manager=model_manager,
+        parser=parser,
+        device=dev,
+        cache_dir=cache_dir,
+        train_cfg=train_cfg,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )

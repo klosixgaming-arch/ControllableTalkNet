@@ -498,9 +498,10 @@ def load_talknet_nemo(
 
 
 def save_talknet_nemo(model: nn.Module, cfg: dict[str, Any], out_path: str | Path) -> Path:
-    """Export a trained plain-PyTorch TalkNet model to a 100% legacy-compatible .nemo tar archive."""
+    """Atomically export a trained plain-PyTorch TalkNet model to a legacy-compatible .nemo tar archive."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".nemo.tmp")
 
     # Ensure we do not embed attached _durs_model / _pitch_model weights into TalkNetSpect.nemo
     raw_sd = {
@@ -514,7 +515,7 @@ def save_talknet_nemo(model: nn.Module, cfg: dict[str, Any], out_path: str | Pat
     torch.save(raw_sd, weights_buf)
     weights_bytes = weights_buf.getvalue()
 
-    with tarfile.open(out_path, "w") as tf:
+    with tarfile.open(tmp_path, "w") as tf:
         ti_cfg = tarfile.TarInfo(name="./model_config.yaml")
         ti_cfg.size = len(cfg_bytes)
         tf.addfile(ti_cfg, io.BytesIO(cfg_bytes))
@@ -523,4 +524,5 @@ def save_talknet_nemo(model: nn.Module, cfg: dict[str, Any], out_path: str | Pat
         ti_w.size = len(weights_bytes)
         tf.addfile(ti_w, io.BytesIO(weights_bytes))
 
+    tmp_path.replace(out_path)
     return out_path

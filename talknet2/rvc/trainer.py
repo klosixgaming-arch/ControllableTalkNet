@@ -31,7 +31,7 @@ PRETRAINED_HF_REPO = "lj1995/VoiceConversionWebUI"
 
 @dataclass
 class RVCTrainConfig:
-    sample_rate: int = 40000  # 40000 or 48000
+    sample_rate: int = 48000  # 48000 (default studio) or 40000
     epochs: int = 120
     batch_size: int = 4
     learning_rate: float = 1e-4
@@ -196,11 +196,11 @@ def build_faiss_index(all_phones_50hz: list[np.ndarray], out_index_path: Path) -
         return None
 
     out_index_path.parent.mkdir(parents=True, exist_ok=True)
-    if n_vecs < 1024:
+    if n_vecs < 4096:
         index = faiss.IndexFlatL2(dim)
         index.add(big_npy)
     else:
-        n_ivf = min(int(16 * np.sqrt(n_vecs)), max(16, n_vecs // 39))
+        n_ivf = max(4, min(int(16 * np.sqrt(n_vecs)), n_vecs // 40))
         index = faiss.index_factory(dim, f"IVF{n_ivf},Flat")
         index.train(big_npy)
         for i in range(0, n_vecs, 8192):
@@ -216,8 +216,9 @@ def export_rvc_inference_checkpoint(
     out_pth: Path,
     info: str = "ControllableTalkNet 2.0 RVC v2",
 ) -> Path:
-    """Export standard RVC v2 inference .pth compatible with ControllableTalkNet 2.0, RVC WebUI, and Applio."""
+    """Atomically export standard RVC v2 inference .pth compatible with ControllableTalkNet 2.0, RVC WebUI, and Applio."""
     out_pth.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pth = out_pth.with_suffix(".pth.tmp")
     raw_sd = net_g.state_dict()
     weight = {
         k: v.detach().cpu().half()
@@ -233,7 +234,8 @@ def export_rvc_inference_checkpoint(
         "f0": 1,
         "version": "v2",
     }
-    torch.save(payload, out_pth)
+    torch.save(payload, tmp_pth)
+    tmp_pth.replace(out_pth)
     return out_pth
 
 
@@ -334,7 +336,8 @@ def train_rvc_v2(
     sched_d = torch.optim.lr_scheduler.ExponentialLR(opt_d, gamma=0.999875)
 
     ds = _RVCSliceDataset(items, hop_size=hop_size, segment_frames=segment_frames)
-    dl = DataLoader(ds, batch_size=min(train_cfg.batch_size, len(ds)), shuffle=True, collate_fn=_collate_rvc, drop_last=False)
+    cur_bs = max(1, min(int(train_cfg.batch_size), len(ds)))
+    dl = DataLoader(ds, batch_size=cur_bs, shuffle=True, collate_fn=_collate_rvc, drop_last=False)
 
     net_g.train()
     net_d.train()
@@ -350,53 +353,64 @@ def train_rvc_v2(
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Training cancelled by user")
 
-            specs = specs.to(dev)
-            wavs = wavs.to(dev)
-            phones = phones.to(dev)
-            pitches = pitches.to(dev)
-            pitchfs = pitchfs.to(dev)
-            lengths = lengths.to(dev)
-            sids = torch.zeros(specs.size(0), dtype=torch.long, device=dev)
+            try:
+                specs = specs.to(dev)
+                wavs = wavs.to(dev)
+                phones = phones.to(dev)
+                pitches = pitches.to(dev)
+                pitchfs = pitchfs.to(dev)
+                lengths = lengths.to(dev)
+                sids = torch.zeros(specs.size(0), dtype=torch.long, device=dev)
 
-            y_hat, ids_slice, _, z_mask, (z, z_p, m_p, logs_p, m_q, logs_q) = net_g(
-                phones, lengths, pitches, pitchfs, specs, lengths, sids
-            )
-            y_slice = slice_segments(wavs, ids_slice * hop_size, segment_frames * hop_size)
+                y_hat, ids_slice, _, z_mask, (z, z_p, m_p, logs_p, m_q, logs_q) = net_g(
+                    phones, lengths, pitches, pitchfs, specs, lengths, sids
+                )
+                y_slice = slice_segments(wavs, ids_slice * hop_size, segment_frames * hop_size)
 
-            # Match exact waveform length if off by 1 sample
-            min_w = min(y_slice.shape[-1], y_hat.shape[-1])
-            y_slice = y_slice[..., :min_w]
-            y_hat = y_hat[..., :min_w]
+                min_w = min(y_slice.shape[-1], y_hat.shape[-1])
+                y_slice = y_slice[..., :min_w]
+                y_hat = y_hat[..., :min_w]
 
-            # 1) Discriminator step
-            opt_d.zero_grad(set_to_none=True)
-            y_d_r, y_d_g, _, _ = net_d(y_slice, y_hat.detach())
-            loss_d = _disc_loss(y_d_r, y_d_g)
-            loss_d.backward()
-            torch.nn.utils.clip_grad_norm_(net_d.parameters(), 10.0)
-            opt_d.step()
+                # 1) Discriminator step
+                opt_d.zero_grad(set_to_none=True)
+                y_d_r, y_d_g, _, _ = net_d(y_slice, y_hat.detach())
+                loss_d = _disc_loss(y_d_r, y_d_g)
+                loss_d.backward()
+                torch.nn.utils.clip_grad_norm_(net_d.parameters(), 10.0)
+                opt_d.step()
 
-            # 2) Generator step
-            opt_g.zero_grad(set_to_none=True)
-            y_d_r, y_d_g, fmap_r, fmap_g = net_d(y_slice, y_hat)
+                # 2) Generator step
+                opt_g.zero_grad(set_to_none=True)
+                y_d_r, y_d_g, fmap_r, fmap_g = net_d(y_slice, y_hat)
 
-            mel_real = _spec_to_mel(_linear_spectrogram(y_slice.squeeze(1), n_fft, hop_size, win_size), sr, n_fft)
-            mel_fake = _spec_to_mel(_linear_spectrogram(y_hat.squeeze(1), n_fft, hop_size, win_size), sr, n_fft)
-            t_m = min(mel_real.shape[-1], mel_fake.shape[-1])
-            loss_mel = F.l1_loss(mel_fake[..., :t_m], mel_real[..., :t_m]) * 45.0
-            loss_kl = _kl_loss(z_p, logs_q, m_p, logs_p, z_mask)
-            loss_fm = _feature_loss(fmap_r, fmap_g)
-            loss_adv = _gen_loss(y_d_g)
-            loss_g = loss_adv + loss_fm + loss_mel + loss_kl
-            loss_g.backward()
-            torch.nn.utils.clip_grad_norm_(net_g.parameters(), 10.0)
-            opt_g.step()
+                mel_real = _spec_to_mel(_linear_spectrogram(y_slice.squeeze(1), n_fft, hop_size, win_size), sr, n_fft)
+                mel_fake = _spec_to_mel(_linear_spectrogram(y_hat.squeeze(1), n_fft, hop_size, win_size), sr, n_fft)
+                t_m = min(mel_real.shape[-1], mel_fake.shape[-1])
+                loss_mel = F.l1_loss(mel_fake[..., :t_m], mel_real[..., :t_m]) * 45.0
+                loss_kl = _kl_loss(z_p, logs_q, m_p, logs_p, z_mask)
+                loss_fm = _feature_loss(fmap_r, fmap_g)
+                loss_adv = _gen_loss(y_d_g)
+                loss_g = loss_adv + loss_fm + loss_mel + loss_kl
+                loss_g.backward()
+                torch.nn.utils.clip_grad_norm_(net_g.parameters(), 10.0)
+                opt_g.step()
 
-            ep_g_loss += float(loss_g.item())
-            ep_d_loss += float(loss_d.item())
-            ep_mel_loss += float(loss_mel.item())
-            n_batches += 1
-            global_step += 1
+                ep_g_loss += float(loss_g.item())
+                ep_d_loss += float(loss_d.item())
+                ep_mel_loss += float(loss_mel.item())
+                n_batches += 1
+                global_step += 1
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower():
+                    opt_g.zero_grad(set_to_none=True)
+                    opt_d.zero_grad(set_to_none=True)
+                    empty_cache(dev)
+                    if cur_bs > 1:
+                        cur_bs = max(1, cur_bs // 2)
+                        dl = DataLoader(ds, batch_size=cur_bs, shuffle=True, collate_fn=_collate_rvc, drop_last=False)
+                    emit("rvc_warn", f"OOM during RVC training; lowered batch size to {cur_bs} and cleared cache.")
+                    continue
+                raise
 
         sched_g.step()
         sched_d.step()

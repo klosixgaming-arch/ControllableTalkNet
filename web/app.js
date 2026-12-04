@@ -16,11 +16,53 @@ const state = {
   micChunks: [],
   trainPollTimer: null,
   trainClips: [],
+  lastTrainedResult: null,
 };
 
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+const systemLightQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+
+function isLightTheme() {
+  const explicit = document.documentElement.dataset.theme;
+  if (explicit === "light") return true;
+  if (explicit === "dark") return false;
+  return !!(systemLightQuery && systemLightQuery.matches);
+}
+
+function applyTheme(mode) {
+  const m = (mode === "light" || mode === "dark") ? mode : "system";
+  if (m === "system") {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = m;
+  }
+  try { localStorage.setItem("ctn2_theme", m); } catch (_) {}
+  const sel = $("#theme-select");
+  if (sel) sel.value = m;
+  if (typeof drawPianoRoll === "function" && $("#pitch-canvas")) drawPianoRoll();
+}
+
+function initTheme() {
+  let saved = "system";
+  try { saved = localStorage.getItem("ctn2_theme") || "system"; } catch (_) {}
+  applyTheme(saved);
+  const sel = $("#theme-select");
+  if (sel) {
+    sel.addEventListener("change", () => applyTheme(sel.value));
+  }
+  if (systemLightQuery) {
+    const onSysChange = () => {
+      if (!document.documentElement.dataset.theme) {
+        if (typeof drawPianoRoll === "function" && $("#pitch-canvas")) drawPianoRoll();
+      }
+    };
+    if (systemLightQuery.addEventListener) systemLightQuery.addEventListener("change", onSysChange);
+    else if (systemLightQuery.addListener) systemLightQuery.addListener(onSysChange);
+  }
+}
 
 function hzToMidi(hz) {
   return hz > 1 ? 69 + 12 * Math.log2(hz / 440) : 0;
@@ -302,23 +344,28 @@ function drawPianoRoll() {
   const midiSpan = MIDI_MAX - MIDI_MIN;
   const midiToY = (m) => h - ((m - MIDI_MIN) / midiSpan) * h;
 
+  const light = isLightTheme();
   // Piano grid background
   const blackKeys = new Set([1, 3, 6, 8, 10]);
   for (let m = MIDI_MIN; m <= MIDI_MAX; m++) {
     const yTop = midiToY(m + 0.5);
     const yBot = midiToY(m - 0.5);
     const pc = m % 12;
-    pctx.fillStyle = blackKeys.has(pc) ? "#0b0d14" : "#111521";
+    pctx.fillStyle = light
+      ? (blackKeys.has(pc) ? "#e8eef7" : "#f8fafc")
+      : (blackKeys.has(pc) ? "#0b0d14" : "#111521");
     pctx.fillRect(KEY_W, yTop, w - KEY_W, yBot - yTop);
-    pctx.fillStyle = blackKeys.has(pc) ? "#1b2030" : "#262d40";
+    pctx.fillStyle = light
+      ? (blackKeys.has(pc) ? "#cbd5e1" : "#e2e8f0")
+      : (blackKeys.has(pc) ? "#1b2030" : "#262d40");
     pctx.fillRect(0, yTop, KEY_W - 2, Math.max(1, yBot - yTop - 1));
     if (pc === 0) {
-      pctx.strokeStyle = "rgba(124,92,255,0.28)";
+      pctx.strokeStyle = light ? "rgba(99,68,245,0.22)" : "rgba(124,92,255,0.28)";
       pctx.beginPath();
       pctx.moveTo(KEY_W, midiToY(m));
       pctx.lineTo(w, midiToY(m));
       pctx.stroke();
-      pctx.fillStyle = "#94a3b8";
+      pctx.fillStyle = light ? "#475569" : "#94a3b8";
       pctx.font = "10px monospace";
       pctx.fillText(midiToName(m), 5, midiToY(m) + 3);
     }
@@ -352,8 +399,8 @@ function drawPianoRoll() {
     pctx.restore();
   };
 
-  plotCurve(state.origF0, "rgba(148, 163, 184, 0.45)", 1.5, [4, 3]);
-  plotCurve(state.previewF0.length ? state.previewF0 : state.editedF0, "#22d3ee", 2.4);
+  plotCurve(state.origF0, light ? "rgba(71, 85, 105, 0.45)" : "rgba(148, 163, 184, 0.45)", 1.5, [4, 3]);
+  plotCurve(state.previewF0.length ? state.previewF0 : state.editedF0, light ? "#0284c7" : "#22d3ee", 2.4);
 }
 
 function editPitchAtEvent(ev) {
@@ -512,6 +559,7 @@ async function doGenerate() {
       use_srec: $("#chk-srec").checked,
       use_superres: $("#superres-mode").value !== "off",
       superres_mode: $("#superres-mode").value,
+      fix_ay_diphthongs: $("#chk-fix-ay").checked,
       normalize_output: $("#chk-norm").checked,
       rvc: {
         enabled: $("#chk-rvc").checked,
@@ -603,6 +651,7 @@ async function loadHistory() {
       } else {
         $("#superres-mode").value = s.use_superres === false ? "off" : "novasr";
       }
+      $("#chk-fix-ay").checked = s.fix_ay_diphthongs !== false;
       if (s.autotune) {
         $("#chk-autotune").checked = !!s.autotune.enabled;
         $("#at-mode").value = s.autotune.mode || "pre";
@@ -670,10 +719,28 @@ async function uploadTrainFiles(fileList) {
   loadTrainProjects();
 }
 
+function updateTrainStepper(stats) {
+  const s1 = $("#step-chip-1"), s2 = $("#step-chip-2"), s3 = $("#step-chip-3"), s4 = $("#step-chip-4");
+  if (!s1 || !stats) return;
+  const rCount = (stats.raw_files || []).length;
+  s1.classList.toggle("done", rCount > 0 || stats.total_clips > 0);
+  s1.lastElementChild.textContent = rCount > 0 ? `${rCount} file(s)` : (stats.total_clips > 0 ? "Clips present" : "Upload audio");
+
+  s2.classList.toggle("done", !!stats.ready_for_rvc || stats.enabled_clips > 0);
+  s2.lastElementChild.textContent = stats.enabled_clips > 0 ? `${stats.enabled_clips} (${stats.total_minutes}m)` : "Not sliced";
+
+  const needsTxt = ($("#train-mode")?.value || "talknet_and_rvc") !== "rvc_only";
+  s3.classList.toggle("done", !needsTxt || !!stats.ready_for_talknet);
+  s3.lastElementChild.textContent = !needsTxt ? "Skipped (RVC)" : (stats.transcribed_clips > 0 ? `${stats.transcribed_clips}/${stats.enabled_clips}` : "Not transcribed");
+
+  s4.classList.toggle("done", stats.total_seconds >= 60);
+  s4.lastElementChild.textContent = stats.quality_tier || "--";
+}
+
 function renderTrainStats(stats) {
   if (!stats) return;
   $("#train-stats-bar").textContent =
-    `Project: ${stats.project} | Raw files: ${stats.raw_files.length} | Clips: ${stats.enabled_clips}/${stats.total_clips} | Transcribed: ${stats.transcribed_clips} | Total: ${stats.total_minutes} min`;
+    `Project: ${stats.project} | Raw files: ${stats.raw_files.length} | Clips: ${stats.enabled_clips}/${stats.total_clips} | Transcribed: ${stats.transcribed_clips} | Total: ${stats.total_minutes} min (${stats.quality_tier || "Ready"})`;
   const wb = $("#train-warnings");
   if (stats.warnings && stats.warnings.length) {
     wb.textContent = stats.warnings.join(" | ");
@@ -681,6 +748,7 @@ function renderTrainStats(stats) {
   } else {
     wb.classList.add("hidden");
   }
+  updateTrainStepper(stats);
 }
 
 async function loadTrainClips() {
@@ -691,7 +759,7 @@ async function loadTrainClips() {
   state.trainClips = data.clips || [];
   const tbody = $("#train-clips-tbody");
   if (!state.trainClips.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted center">No sliced clips yet. Click Auto-Slice in Step 2.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="muted center">No sliced clips yet. Click Auto-Slice in Step 2 or use 1-Click Auto-Prepare above.</td></tr>`;
     return;
   }
   tbody.innerHTML = state.trainClips
@@ -710,6 +778,13 @@ async function loadTrainClips() {
 }
 
 $("#btn-train-reload-clips").addEventListener("click", loadTrainClips);
+$("#btn-train-autoclean").addEventListener("click", async () => {
+  const name = getProjectName();
+  if (!name) return;
+  const res = await api(`/api/train/projects/${encodeURIComponent(name)}/auto-clean`, { method: "POST" });
+  renderTrainStats(res.stats);
+  await loadTrainClips();
+});
 $("#btn-train-save-clips").addEventListener("click", async () => {
   const name = getProjectName();
   if (!name) return;
@@ -749,6 +824,34 @@ $("#btn-train-transcribe").addEventListener("click", async () => {
   startPollingTrainJob();
 });
 
+function buildTrainRequestBody(name) {
+  return {
+    voice_name: name,
+    mode: $("#train-mode").value,
+    preset: $("#train-preset").value,
+    talknet_sample_rate: parseInt($("#train-talknet-sr").value || "48000", 10),
+    warmstart_voice_id: $("#train-warmstart").value || null,
+    batch_size: parseInt($("#train-batch").value || "0", 10),
+    rvc_sample_rate: parseInt($("#train-rvc-sr").value || "48000", 10),
+    rvc_batch_size: parseInt($("#train-rvc-batch").value || "0", 10),
+  };
+}
+
+$("#btn-train-auto").addEventListener("click", async () => {
+  const name = getProjectName();
+  if (!name) return;
+  try {
+    await api(`/api/train/projects/${encodeURIComponent(name)}/auto-train`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(buildTrainRequestBody(name)),
+    });
+    startPollingTrainJob();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
 $("#btn-train-start").addEventListener("click", async () => {
   const name = getProjectName();
   if (!name) return;
@@ -756,16 +859,7 @@ $("#btn-train-start").addEventListener("click", async () => {
     await api(`/api/train/projects/${encodeURIComponent(name)}/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        voice_name: name,
-        mode: $("#train-mode").value,
-        preset: $("#train-preset").value,
-        talknet_sample_rate: parseInt($("#train-talknet-sr").value || "48000", 10),
-        warmstart_voice_id: $("#train-warmstart").value || null,
-        batch_size: parseInt($("#train-batch").value || "16", 10),
-        rvc_sample_rate: parseInt($("#train-rvc-sr").value || "48000", 10),
-        rvc_batch_size: parseInt($("#train-rvc-batch").value || "4", 10),
-      }),
+      body: JSON.stringify(buildTrainRequestBody(name)),
     });
     startPollingTrainJob();
   } catch (err) {
@@ -777,15 +871,30 @@ $("#btn-train-cancel").addEventListener("click", async () => {
   await api("/api/train/cancel", { method: "POST" });
 });
 
+$("#btn-test-trained").addEventListener("click", () => {
+  const r = state.lastTrainedResult;
+  if (r && r.voice_id) {
+    $("#voice-select").value = r.voice_id;
+    $("#chk-rvc").checked = !!r.rvc_model;
+    onVoiceSelected();
+  } else if (r && r.rvc_model) {
+    $("#rvc-select").value = r.rvc_model;
+    $("#chk-rvc").checked = true;
+  }
+  const synthTab = $(`#main-tabs .tab[data-tab="synth"]`);
+  if (synthTab) synthTab.click();
+});
+
 function drawLossChart(history) {
   const c = $("#loss-canvas");
   const ctx = c.getContext("2d");
   ctx.clearRect(0, 0, c.width, c.height);
   if (!history || history.length < 2) return;
+  const light = isLightTheme();
   const vals = history.map((h) => h.loss);
   const minV = Math.min(...vals);
   const maxV = Math.max(...vals, minV + 1e-4);
-  ctx.strokeStyle = "#22d3ee";
+  ctx.strokeStyle = light ? "#0284c7" : "#22d3ee";
   ctx.lineWidth = 2;
   ctx.beginPath();
   vals.forEach((v, i) => {
@@ -795,7 +904,7 @@ function drawLossChart(history) {
     else ctx.lineTo(x, y);
   });
   ctx.stroke();
-  ctx.fillStyle = "#94a3b8";
+  ctx.fillStyle = light ? "#475569" : "#94a3b8";
   ctx.font = "11px monospace";
   ctx.fillText(`min: ${minV.toFixed(4)}  cur: ${vals[vals.length - 1].toFixed(4)}`, 12, 16);
 }
@@ -803,6 +912,7 @@ function drawLossChart(history) {
 function startPollingTrainJob() {
   $("#train-progress-box").classList.remove("hidden");
   $("#btn-train-cancel").classList.remove("hidden");
+  $("#train-complete-banner").classList.add("hidden");
   clearInterval(state.trainPollTimer);
   state.trainPollTimer = setInterval(async () => {
     try {
@@ -822,8 +932,14 @@ function startPollingTrainJob() {
         $("#btn-train-cancel").classList.add("hidden");
         if (j.kind === "slice" || j.kind === "transcribe") await loadTrainClips();
         if (j.kind === "train" && j.status === "completed") {
-          await loadVoices();
-          await loadRvcModels();
+          state.lastTrainedResult = j.result || null;
+          await Promise.all([loadVoices(), loadRvcModels(), loadTrainClips()]);
+          const banner = $("#train-complete-banner");
+          if (banner) {
+            const srKhz = ((j.result && j.result.sample_rate) || 48000) / 1000;
+            $("#train-complete-msg").textContent = `Training complete! Voice '${(j.result && j.result.voice_name) || j.project}' is ready at ${srKhz} kHz.`;
+            banner.classList.remove("hidden");
+          }
         }
       }
     } catch (_) {}
@@ -847,6 +963,7 @@ $("#btn-batch-run").addEventListener("click", async () => {
         lines,
         use_superres: $("#superres-mode").value !== "off",
         superres_mode: $("#superres-mode").value,
+        fix_ay_diphthongs: $("#chk-fix-ay").checked,
         rvc: { enabled: $("#batch-rvc").checked },
       }),
     });
@@ -969,6 +1086,7 @@ function renderModelsTable() {
 
 // ---------------- Boot ----------------
 (async () => {
+  initTheme();
   await initSystem();
   await Promise.all([loadVoices(), loadRvcModels(), loadReferences(), loadHistory()]);
   drawPianoRoll();

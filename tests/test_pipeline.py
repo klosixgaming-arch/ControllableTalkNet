@@ -31,7 +31,7 @@ def test_full_pipeline_reference_autotune_srec_rvc_and_onnx(tmp_path: Path):
 
     eng = ControllableTalkNet2(cfg)
 
-    # 1) Text-only DRA synthesis to create a realistic vocal reference clip
+    # 1) Text-only DRA synthesis -> default 48 kHz NovaSR super-resolution
     res_dra = eng.generate(
         SynthesisRequest(
             voice_id=LEGACY_VOICE_ID,
@@ -40,12 +40,12 @@ def test_full_pipeline_reference_autotune_srec_rvc_and_onnx(tmp_path: Path):
             use_superres=True,
         )
     )
-    assert res_dra.sample_rate == 32000
-    assert len(res_dra.audio) > 16000
+    assert res_dra.sample_rate == 48000
+    assert len(res_dra.audio) > 32000
     ref_wav = tmp_path / "refs" / "test_ref.wav"
     sf.write(str(ref_wav), res_dra.audio, res_dra.sample_rate)
 
-    # 2) Reference transfer + Singing Autotune (pre) + GPU VQGAN srec
+    # 2) Reference transfer + Singing Autotune (pre) + GPU VQGAN srec + 32 kHz HiFi-SR
     res_ref = eng.generate(
         SynthesisRequest(
             voice_id=LEGACY_VOICE_ID,
@@ -55,6 +55,7 @@ def test_full_pipeline_reference_autotune_srec_rvc_and_onnx(tmp_path: Path):
             autotune=AutotuneSettings(enabled=True, mode="pre", key="auto", scale="major", strength=0.9),
             use_srec=True,
             use_superres=True,
+            superres_mode="hifisr",
         )
     )
     assert res_ref.sample_rate == 32000
