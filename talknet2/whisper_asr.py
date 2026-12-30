@@ -76,6 +76,13 @@ class WhisperTranscriber:
     ) -> TranscriptResult:
         pipe = self._ensure_loaded(model_id)
         wav16 = resample_audio(audio, sr, 16000) if sr != 16000 else np.asarray(audio, dtype=np.float32)
+        if wav16.ndim > 1:
+            wav16 = wav16.mean(axis=-1)
+        wav16 = np.asarray(wav16, dtype=np.float32)
+
+        # Whisper requires return_timestamps=True for long-form audio (> 30s / > 3000 mel frames).
+        is_long_form = len(wav16) > 29 * 16000
+        effective_timestamps = bool(return_timestamps or is_long_form)
 
         gen_kwargs: dict[str, Any] = {"task": "transcribe"}
         if language and language.lower() != "auto":
@@ -83,10 +90,12 @@ class WhisperTranscriber:
 
         res = pipe(
             {"array": wav16, "sampling_rate": 16000},
-            return_timestamps=return_timestamps,
+            return_timestamps=effective_timestamps,
             generate_kwargs=gen_kwargs,
         )
         raw = str(res.get("text", "")).strip()
+        if not raw and res.get("chunks"):
+            raw = " ".join(str(c.get("text", "")).strip() for c in res["chunks"] if str(c.get("text", "")).strip())
         chunks = list(res.get("chunks", [])) if return_timestamps else []
         norm = normalize_spoken_text(raw)
         return TranscriptResult(

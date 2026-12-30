@@ -305,8 +305,7 @@ function onVoiceSelected() {
     : "Applies to 22.05 kHz voices when RVC is off.";
 
   if (v.default_pitch_shift) {
-    $("#rng-shift").value = v.default_pitch_shift;
-    $("#lbl-shift").textContent = v.default_pitch_shift;
+    setPitchShiftUI(v.default_pitch_shift, { autoCheck: true });
   }
 
   // Debounced warm-preload on dropdown change (only for TalkNet .nemo voices)
@@ -711,7 +710,7 @@ $("#btn-pitch-preview").addEventListener("click", async () => {
 
 function updateAutotunePreview() {
   if (!state.editedF0.length) { drawPianoRoll(); return; }
-  const shift = parseFloat($("#rng-shift").value || "0");
+  const shift = getEffectivePitchShift();
   const enabled = $("#chk-autotune").checked;
 
   if (!enabled) {
@@ -745,9 +744,85 @@ function updateAutotunePreview() {
   }, 120);
 }
 
+// Classic TalkNet "Change input pitch" toggle + synced slider/number dial/reset
+function clampPitchShift(val) {
+  const n = parseFloat(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-12, Math.min(12, Math.round(n)));
+}
+
+function syncPitchShiftMuted() {
+  const wrap = $("#pitch-shift-controls");
+  const chk = $("#chk-pitch-shift");
+  if (!wrap || !chk) return;
+  wrap.classList.toggle("is-muted", !chk.checked);
+}
+
+function getEffectivePitchShift() {
+  const chk = $("#chk-pitch-shift");
+  if (chk && !chk.checked) return 0;
+  const raw = $("#num-shift")?.value ?? $("#rng-shift")?.value ?? "0";
+  return clampPitchShift(raw);
+}
+
+function setPitchShiftUI(val, { autoCheck = true, refresh = true } = {}) {
+  const clamped = clampPitchShift(val);
+  const rng = $("#rng-shift");
+  const num = $("#num-shift");
+  const chk = $("#chk-pitch-shift");
+  if (rng) rng.value = String(clamped);
+  if (num) num.value = String(clamped);
+  if (autoCheck && chk) chk.checked = clamped !== 0;
+  syncPitchShiftMuted();
+  if (refresh) updateAutotunePreview();
+}
+
+$("#chk-pitch-shift")?.addEventListener("change", () => {
+  syncPitchShiftMuted();
+  updateAutotunePreview();
+});
+
+$("#rng-shift")?.addEventListener("input", (e) => {
+  const clamped = clampPitchShift(e.target.value);
+  const num = $("#num-shift");
+  const chk = $("#chk-pitch-shift");
+  if (num) num.value = String(clamped);
+  if (chk && clamped !== 0) chk.checked = true;
+  syncPitchShiftMuted();
+  updateAutotunePreview();
+});
+
+$("#num-shift")?.addEventListener("input", (e) => {
+  const raw = parseFloat(e.target.value);
+  if (!Number.isFinite(raw)) return;
+  const clamped = Math.max(-12, Math.min(12, Math.round(raw)));
+  const rng = $("#rng-shift");
+  const chk = $("#chk-pitch-shift");
+  if (rng) rng.value = String(clamped);
+  if (chk && clamped !== 0) chk.checked = true;
+  syncPitchShiftMuted();
+  updateAutotunePreview();
+});
+
+$("#num-shift")?.addEventListener("change", (e) => {
+  const clamped = clampPitchShift(e.target.value);
+  e.target.value = String(clamped);
+  const rng = $("#rng-shift");
+  const chk = $("#chk-pitch-shift");
+  if (rng) rng.value = String(clamped);
+  if (chk && clamped !== 0) chk.checked = true;
+  syncPitchShiftMuted();
+  updateAutotunePreview();
+});
+
+$("#btn-shift-reset")?.addEventListener("click", () => {
+  setPitchShiftUI(0, { autoCheck: true });
+});
+
+syncPitchShiftMuted();
+
 // Wire sliders & autotune inputs
 [
-  ["#rng-shift", "#lbl-shift", -1],
   ["#rng-at-strength", "#lbl-at-strength", -1],
   ["#rng-at-speed", "#lbl-at-speed", -1],
   ["#rng-at-vib", "#lbl-at-vib", -1],
@@ -766,7 +841,7 @@ function updateAutotunePreview() {
   if (!el) return;
   el.addEventListener("input", () => {
     $(lbl).textContent = dec > 0 ? parseFloat(el.value).toFixed(dec) : el.value;
-    if (rng.startsWith("#rng-at") || rng === "#rng-shift") updateAutotunePreview();
+    if (rng.startsWith("#rng-at")) updateAutotunePreview();
   });
 });
 ["#chk-autotune", "#at-key", "#at-scale"].forEach((s) => $(s).addEventListener("change", updateAutotunePreview));
@@ -807,7 +882,7 @@ async function doGenerate() {
       disable_reference: engine === "talknet" ? disable_reference : false,
       direct_rvc,
       engine,
-      pitch_shift_semitones: parseFloat($("#rng-shift").value),
+      pitch_shift_semitones: getEffectivePitchShift(),
       speed: parseFloat($("#num-speed").value || "1.0"),
       pitch_extractor: $("#pitch-extractor").value,
       custom_f0_hz: state.pitchEditedByUser ? state.editedF0 : null,
@@ -848,7 +923,7 @@ async function doGenerate() {
         diffusion_steps: parseInt($("#rng-seedvc-steps")?.value || "45", 10),
         inference_cfg_rate: parseFloat($("#rng-seedvc-cfg")?.value || "0.7"),
         length_adjust: parseFloat($("#rng-seedvc-len")?.value || "1.0"),
-        semi_tone_shift: Math.round(parseFloat($("#rng-shift").value || "0")),
+        semi_tone_shift: Math.round(getEffectivePitchShift()),
       },
       output_format: $("#out-format").value,
       output_sample_rate: $("#out-sr").value ? parseInt($("#out-sr").value, 10) : null,
@@ -966,8 +1041,7 @@ function renderHistoryList() {
       $("#transcript").value = s.transcript || "";
       $("#chk-dra").checked = !!s.disable_reference;
       $("#ref-card").style.opacity = $("#chk-dra").checked ? "0.45" : "1";
-      $("#rng-shift").value = s.pitch_shift_semitones || 0;
-      $("#lbl-shift").textContent = s.pitch_shift_semitones || 0;
+      setPitchShiftUI(s.pitch_shift_semitones || 0, { autoCheck: true });
       $("#chk-srec").checked = !!s.use_srec;
       if (s.superres_mode) {
         $("#superres-mode").value = s.superres_mode;

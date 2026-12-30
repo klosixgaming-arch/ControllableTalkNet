@@ -138,11 +138,18 @@
             <p class="hint" id="voice-notes"></p>
 
             <hr class="divider mt-sm" />
-            <div class="compact-grid mt-sm">
-              <label class="slider-field">
-                <span class="slider-head"><span>Pitch Shift (semitones)</span><b id="lbl-shift">0</b></span>
-                <input type="range" id="rng-shift" min="-12" max="12" step="1" value="0" />
+            <div class="pitch-shift-bar mt-sm">
+              <label class="check strong" title="Shift the input reference pitch by semitones before synthesis (classic TalkNet 'Change input pitch').">
+                <input type="checkbox" id="chk-pitch-shift" /> Change input pitch
               </label>
+              <div class="pitch-shift-controls is-muted" id="pitch-shift-controls">
+                <input type="range" id="rng-shift" min="-12" max="12" step="1" value="0" class="grow" aria-label="Pitch shift slider" />
+                <input type="number" id="num-shift" min="-12" max="12" step="1" value="0" class="input input-sm pitch-num" aria-label="Pitch shift semitones" />
+                <span class="hint">st</span>
+                <button id="btn-shift-reset" class="btn btn-ghost btn-sm" type="button" title="Reset pitch shift to 0">0</button>
+              </div>
+            </div>
+            <div class="compact-grid mt-sm">
               <label>Mode
                 <select id="at-mode" class="input">
                   <option value="pre" selected>Pre-Synth (0 artifacts)</option>
